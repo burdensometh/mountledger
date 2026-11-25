@@ -1,0 +1,17 @@
+[package]
+name = "mountledger"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "mountledger"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mountledger"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+
