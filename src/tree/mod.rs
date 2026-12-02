@@ -118,14 +118,20 @@ pub fn visible_children(state: &State, parent: MountId) -> Vec<MountId> {
 }
 
 pub fn subtree_preorder(state: &State, root: MountId) -> Vec<MountId> {
-    fn walk(state: &State, id: MountId, output: &mut Vec<MountId>) {
+    fn walk(state: &State, id: MountId, output: &mut Vec<MountId>, seen: &mut BTreeSet<MountId>) {
+        // A parent cycle can only arise from a corrupt checkpoint; stop walking
+        // instead of recursing forever.
+        if !seen.insert(id) {
+            return;
+        }
         output.push(id);
         for child in visible_children(state, id) {
-            walk(state, child, output);
+            walk(state, child, output, seen);
         }
     }
     let mut output = Vec::new();
-    walk(state, root, &mut output);
+    let mut seen = BTreeSet::new();
+    walk(state, root, &mut output, &mut seen);
     output
 }
 

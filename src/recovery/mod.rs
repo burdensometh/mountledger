@@ -3,11 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::model::{
-    LedgerError, Mount, MountState, Namespace, OpenRef, OperationRecord, Propagation, State,
+    Delivery, DeliveryState, LedgerError, Mount, MountState, Namespace, OpenRef, OperationRecord,
+    Propagation, PropagationEvent, State,
 };
 use crate::tree;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 fn escape(value: &str) -> String {
     let mut output = String::new();
@@ -88,6 +89,31 @@ pub fn encode(state: &State) -> String {
         let mounts = operation.mounts.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
         lines.push(format!("O\t{}\t{}", escape(&operation.operation), mounts));
     }
+    for event in state.events.values() {
+        lines.push(format!(
+            "E\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            escape(&event.operation),
+            event.source_namespace,
+            event.source_parent,
+            event.source_mount.map(|id| id.to_string()).unwrap_or_else(|| "-".to_string()),
+            escape(&event.name),
+            escape(&event.fs_key),
+            u8::from(event.read_only),
+            event.propagation.encode(),
+            event.status().encode(),
+        ));
+        for delivery in &event.deliveries {
+            lines.push(format!(
+                "D\t{}\t{}\t{}\t{}\t{}\t{}",
+                escape(&event.operation),
+                delivery.index,
+                delivery.target_parent,
+                delivery.state.encode(),
+                delivery.mount.map(|id| id.to_string()).unwrap_or_else(|| "-".to_string()),
+                delivery.note.as_deref().map(escape).unwrap_or_else(|| "-".to_string()),
+            ));
+        }
+    }
     lines.push(String::new());
     lines.join("\n")
 }
@@ -114,7 +140,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
         return Err(LedgerError::CorruptCheckpoint("missing header".to_string()));
     }
     let version: u32 = number(field(&header, 1, 1)?, "version", 1)?;
-    if version != 1 && version != VERSION {
+    if version != 1 && version != 2 && version != VERSION {
         return Err(LedgerError::UnsupportedCheckpoint(version));
     }
     let mut state = State {
@@ -187,7 +213,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                     return Err(LedgerError::CorruptCheckpoint(format!("line {line} duplicate mount")));
                 }
             }
-            "R" if version == VERSION => {
+            "R" if version >= 2 => {
                 let reference = OpenRef {
                     id: number(field(&fields, 1, line)?, "reference id", line)?,
                     mount: number(field(&fields, 2, line)?, "reference mount", line)?,
@@ -195,7 +221,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                 };
                 state.refs.insert(reference.id, reference);
             }
-            "O" if version == VERSION => {
+            "O" if version >= 2 => {
                 let operation = unescape(field(&fields, 1, line)?)?;
                 let mounts = if field(&fields, 2, line)?.is_empty() {
                     Vec::new()
@@ -207,12 +233,60 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                 };
                 state.operations.insert(operation.clone(), OperationRecord { operation, mounts });
             }
+            "E" if version >= 3 => {
+                let operation = unescape(field(&fields, 1, line)?)?;
+                let event = PropagationEvent {
+                    operation: operation.clone(),
+                    source_namespace: number(field(&fields, 2, line)?, "event namespace", line)?,
+                    source_parent: number(field(&fields, 3, line)?, "event source parent", line)?,
+                    source_mount: match field(&fields, 4, line)? {
+                        "-" => None,
+                        raw => Some(number(raw, "event source mount", line)?),
+                    },
+                    name: unescape(field(&fields, 5, line)?)?,
+                    fs_key: unescape(field(&fields, 6, line)?)?,
+                    read_only: field(&fields, 7, line)? == "1",
+                    propagation: Propagation::decode(field(&fields, 8, line)?)?,
+                    deliveries: Vec::new(),
+                };
+                // Field 9 is the encoded rollup status; it is recomputed from deliveries.
+                if state.events.insert(operation.clone(), event).is_some() {
+                    return Err(LedgerError::CorruptCheckpoint(format!(
+                        "line {line} duplicate propagation event"
+                    )));
+                }
+            }
+            "D" if version >= 3 => {
+                let operation = unescape(field(&fields, 1, line)?)?;
+                let delivery = Delivery {
+                    index: number(field(&fields, 2, line)?, "delivery index", line)?,
+                    target_parent: number(field(&fields, 3, line)?, "delivery target", line)?,
+                    state: DeliveryState::decode(field(&fields, 4, line)?)?,
+                    mount: match field(&fields, 5, line)? {
+                        "-" => None,
+                        raw => Some(number(raw, "delivery mount", line)?),
+                    },
+                    note: match field(&fields, 6, line)? {
+                        "-" => None,
+                        raw => Some(unescape(raw)?),
+                    },
+                };
+                let event = state.events.get_mut(&operation).ok_or_else(|| {
+                    LedgerError::CorruptCheckpoint(format!(
+                        "line {line} delivery references unknown event {operation}"
+                    ))
+                })?;
+                event.deliveries.push(delivery);
+            }
             kind => {
                 return Err(LedgerError::CorruptCheckpoint(format!(
                     "line {line} unsupported record {kind}"
                 )))
             }
         }
+    }
+    for event in state.events.values_mut() {
+        event.deliveries.sort_by_key(|delivery| delivery.index);
     }
     if version == 1 {
         state.next_peer = state
@@ -230,6 +304,43 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
 }
 
 pub fn validate(state: &State) -> Result<(), LedgerError> {
+    // ID counters are monotonic allocators: every live row was handed an id from
+    // the counter and the counter only grows (deleted rows never reuse ids), so a
+    // counter at or below the largest id in its table signals a tampered header
+    // that would cause id reuse and overwrite of existing mounts/namespaces.
+    if state.next_namespace <= state.namespaces.keys().next_back().copied().unwrap_or(0) {
+        return Err(LedgerError::CorruptCheckpoint(format!(
+            "next_namespace {} is not ahead of namespace ids",
+            state.next_namespace
+        )));
+    }
+    if state.next_mount <= state.mounts.keys().next_back().copied().unwrap_or(0) {
+        return Err(LedgerError::CorruptCheckpoint(format!(
+            "next_mount {} is not ahead of mount ids",
+            state.next_mount
+        )));
+    }
+    if state.next_ref <= state.refs.keys().next_back().copied().unwrap_or(0) {
+        return Err(LedgerError::CorruptCheckpoint(format!(
+            "next_ref {} is not ahead of reference ids",
+            state.next_ref
+        )));
+    }
+    let max_peer_group = state
+        .mounts
+        .values()
+        .filter_map(|mount| match mount.propagation {
+            Propagation::Shared(group) | Propagation::Slave { master: group } => Some(group),
+            Propagation::Private => None,
+        })
+        .max()
+        .unwrap_or(0);
+    if state.next_peer <= max_peer_group {
+        return Err(LedgerError::CorruptCheckpoint(format!(
+            "next_peer {} is not ahead of propagation group ids",
+            state.next_peer
+        )));
+    }
     let mut roots = BTreeMap::new();
     for namespace in state.namespaces.values() {
         let root = state.mounts.get(&namespace.root).ok_or_else(|| {
@@ -278,6 +389,23 @@ pub fn validate(state: &State) -> Result<(), LedgerError> {
                 "reference {} generation mismatch",
                 reference.id
             )));
+        }
+    }
+    for event in state.events.values() {
+        let mut indexes = BTreeSet::new();
+        for delivery in &event.deliveries {
+            if !indexes.insert(delivery.index) {
+                return Err(LedgerError::CorruptCheckpoint(format!(
+                    "event {} has duplicate delivery index {}",
+                    event.operation, delivery.index
+                )));
+            }
+            if delivery.state == DeliveryState::Applied && delivery.mount.is_none() {
+                return Err(LedgerError::CorruptCheckpoint(format!(
+                    "event {} applied delivery {} is missing its mount identity",
+                    event.operation, delivery.index
+                )));
+            }
         }
     }
     let _ = tree::path_index(state)?;

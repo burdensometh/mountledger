@@ -83,15 +83,67 @@ fn operation_retry_is_idempotent() {
 }
 
 #[test]
-fn propagation_failure_rolls_back_all_targets() {
+fn propagation_failure_keeps_applied_targets_and_records_pending() {
     let mut ledger = Ledger::new();
     run(&mut ledger, "namespace create source");
     run(&mut ledger, "propagation source / shared");
     run(&mut ledger, "namespace clone source peer shared");
     run(&mut ledger, "failpoint on propagation.after_first");
-    assert!(ledger.execute("mount source /partial fs op-fail").is_err());
-    assert!(!run(&mut ledger, "view source").join("\n").contains("partial"));
+    // Partial failure is now a successful manifest call: applied targets stay.
+    let first = run(&mut ledger, "mount source /partial fs op-fail");
+    let text = first.join("\n");
+    assert!(first[0].starts_with("mounts="), "{first:?}");
+    let applied: Vec<u64> = first[0]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .trim_start_matches("mounts=")
+        .split(',')
+        .map(|value| value.parse().unwrap())
+        .collect();
+    assert_eq!(applied.len(), 1, "only the source-side recipient applied first");
+    assert!(text.contains("status=partial"), "{text}");
+    assert!(text.contains(&format!("applied={}", applied[0])), "{text}");
+    assert!(text.contains("pending=2"), "{text}");
+    assert!(run(&mut ledger, "view source").join("\n").contains("partial"));
     assert!(!run(&mut ledger, "view peer").join("\n").contains("partial"));
+
+    // Retrying the same operation after the fault clears fills only the pending peer.
+    run(&mut ledger, "failpoint off propagation.after_first");
+    let retry = run(&mut ledger, "mount source /partial fs op-fail");
+    let retry_ids: Vec<u64> = retry[0]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .trim_start_matches("mounts=")
+        .split(',')
+        .map(|value| value.parse().unwrap())
+        .collect();
+    assert_eq!(retry_ids[0], applied[0], "successful instance identity is preserved");
+    assert_eq!(retry_ids.len(), 2);
+    let peer_view = run(&mut ledger, "view peer").join("\n");
+    assert!(peer_view.contains("path=/partial"));
+    assert!(peer_view.contains(&format!("origin={}", applied[0])));
+}
+
+#[test]
+fn revoked_source_cancels_unfinished_propagation_event() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create source");
+    run(&mut ledger, "propagation source / shared");
+    run(&mut ledger, "namespace clone source peer shared");
+    run(&mut ledger, "failpoint on propagation.after_first");
+    run(&mut ledger, "mount source /partial fs op-fail");
+    let unmounted = run(&mut ledger, "unmount source /partial");
+    assert!(unmounted.join("\n").contains("cancellation operation=op-fail"), "{unmounted:?}");
+    let cancellations = run(&mut ledger, "cancellations").join("\n");
+    assert!(cancellations.contains("operation=op-fail"));
+    assert!(cancellations.contains("reason=source-revoked"));
+    run(&mut ledger, "failpoint off propagation.after_first");
+    let retry = run(&mut ledger, "mount source /partial fs op-fail").join("\n");
+    assert!(retry.contains("status=cancelled"), "{retry}");
+    assert!(!run(&mut ledger, "view peer").join("\n").contains("partial"));
+    run(&mut ledger, "validate");
 }
 
 #[test]

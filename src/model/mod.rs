@@ -99,6 +99,136 @@ pub struct OperationRecord {
     pub mounts: Vec<MountId>,
 }
 
+/// Lifecycle state of one fan-out recipient of a propagation event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryState {
+    /// The recipient has not received its replica yet; the event can be replayed.
+    Pending,
+    /// The replica mount was created and its identity is recorded.
+    Applied,
+    /// The recipient will never receive the replica (e.g. the source was revoked).
+    Cancelled,
+}
+
+impl DeliveryState {
+    pub fn encode(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Applied => "applied",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn decode(value: &str) -> Result<Self, LedgerError> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "applied" => Ok(Self::Applied),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(LedgerError::InvalidState(value.to_string())),
+        }
+    }
+}
+
+/// Whole-event rollup derived from its deliveries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventStatus {
+    /// At least one recipient is still pending and the event is replayable.
+    Open,
+    /// Every recipient has its replica.
+    Complete,
+    /// No recipient is pending and at least one delivery was cancelled.
+    Cancelled,
+}
+
+impl EventStatus {
+    pub fn encode(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Complete => "complete",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// One recipient target (a parent mount in a receiver namespace) of a propagation event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    /// Stable fan-out ordinal, preserved across retries and checkpoint rounds.
+    pub index: usize,
+    /// The parent mount under which the replica is created.
+    pub target_parent: MountId,
+    pub state: DeliveryState,
+    /// The created replica mount once [`DeliveryState::Applied`].
+    pub mount: Option<MountId>,
+    /// Transient failure note while pending, or the cancellation reason.
+    pub note: Option<String>,
+}
+
+/// A durable, replayable propagation event. The original `mount` request is stored
+/// verbatim so a retry with the same operation ID can drive only the pending
+/// recipients without rebuilding any already applied instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropagationEvent {
+    pub operation: OperationId,
+    pub source_namespace: NamespaceId,
+    /// Parent mount the requested path was resolved under in the originating namespace.
+    pub source_parent: MountId,
+    /// The source-side mount instance created by this event (its origin identity).
+    pub source_mount: Option<MountId>,
+    pub name: String,
+    pub fs_key: String,
+    pub read_only: bool,
+    pub propagation: Propagation,
+    pub deliveries: Vec<Delivery>,
+}
+
+impl PropagationEvent {
+    pub fn status(&self) -> EventStatus {
+        let mut has_pending = false;
+        let mut has_cancelled = false;
+        for delivery in &self.deliveries {
+            match delivery.state {
+                DeliveryState::Pending => has_pending = true,
+                DeliveryState::Cancelled => has_cancelled = true,
+                DeliveryState::Applied => {}
+            }
+        }
+        if has_pending {
+            EventStatus::Open
+        } else if has_cancelled {
+            EventStatus::Cancelled
+        } else {
+            EventStatus::Complete
+        }
+    }
+
+    /// Applied replica ids in stable fan-out order.
+    pub fn applied_mounts(&self) -> Vec<MountId> {
+        self.deliveries
+            .iter()
+            .filter_map(|delivery| delivery.mount)
+            .collect()
+    }
+
+    /// Target parent ids still waiting for delivery, in fan-out order.
+    pub fn pending_targets(&self) -> Vec<MountId> {
+        self.deliveries
+            .iter()
+            .filter(|delivery| delivery.state == DeliveryState::Pending)
+            .map(|delivery| delivery.target_parent)
+            .collect()
+    }
+
+    /// Target parent ids whose delivery was cancelled, in fan-out order.
+    pub fn cancelled_targets(&self) -> Vec<MountId> {
+        self.deliveries
+            .iter()
+            .filter(|delivery| delivery.state == DeliveryState::Cancelled)
+            .map(|delivery| delivery.target_parent)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
     pub next_namespace: NamespaceId,
@@ -109,6 +239,8 @@ pub struct State {
     pub mounts: BTreeMap<MountId, Mount>,
     pub refs: BTreeMap<RefId, OpenRef>,
     pub operations: BTreeMap<OperationId, OperationRecord>,
+    /// Durable replayable propagation events keyed by operation ID.
+    pub events: BTreeMap<OperationId, PropagationEvent>,
     pub failpoints: BTreeSet<String>,
 }
 
@@ -123,6 +255,7 @@ impl Default for State {
             mounts: BTreeMap::new(),
             refs: BTreeMap::new(),
             operations: BTreeMap::new(),
+            events: BTreeMap::new(),
             failpoints: BTreeSet::new(),
         }
     }

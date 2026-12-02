@@ -1,4 +1,5 @@
 use crate::model::{LedgerError, MountId, MountState, OpenRef, RefId, State};
+use crate::propagation::CancellationNote;
 use crate::{propagation, tree};
 
 pub fn open(state: &mut State, namespace: u64, path: &str) -> Result<RefId, LedgerError> {
@@ -58,7 +59,12 @@ pub fn close(state: &mut State, reference: RefId) -> Result<bool, LedgerError> {
     Ok(reclaim)
 }
 
-pub fn unmount(state: &mut State, namespace: u64, path: &str, propagate: bool) -> Result<Vec<MountId>, LedgerError> {
+pub fn unmount(
+    state: &mut State,
+    namespace: u64,
+    path: &str,
+    propagate: bool,
+) -> Result<(Vec<MountId>, Vec<CancellationNote>), LedgerError> {
     let mount = tree::resolve(state, namespace, path)?;
     if state.mounts[&mount].parent.is_none() {
         return Err(LedgerError::RootUnmount);
@@ -86,6 +92,10 @@ pub fn unmount(state: &mut State, namespace: u64, path: &str, propagate: bool) -
     for target in reclaimed {
         state.mounts.remove(&target);
     }
-    Ok(detached)
+    // Revoking a source mount terminalises every still-pending delivery of its
+    // propagation events as cancellation records instead of leaving them replayable;
+    // revoking a recipient parent likewise cancels deliveries aimed at it.
+    let cancellations = propagation::cancel_revoked_deliveries(state, &detached);
+    Ok((detached, cancellations))
 }
 
