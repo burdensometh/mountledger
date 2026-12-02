@@ -13,6 +13,7 @@ Run a scenario:
 
 ```sh
 cargo run -- run examples/shared-clone.ml
+cargo run -- run examples/subtree-clone.ml
 cargo run -- run examples/deferred-reopen.ml
 ```
 
@@ -22,6 +23,7 @@ The line protocol also accepts commands on standard input. Names and paths may b
 
 - `namespace create NAME`
 - `namespace clone SOURCE NAME shared|private`
+- `namespace clone SOURCE PATH NAME shared|private` — clone the visible subtree at `PATH` as a new root (also spelled `namespace clone-subtree SOURCE PATH NAME MODE`)
 - `propagation NS PATH private|shared|slave [MASTER_GROUP]`
 - `mount NS PATH FS_KEY OPERATION [ro] [private|shared:N|slave:N]`
 - `unmount NS PATH [local|propagate]`
@@ -31,6 +33,29 @@ The line protocol also accepts commands on standard input. Names and paths may b
 - `failpoint on|off propagation.after_first|checkpoint.after_write`
 
 `view` contains stable namespace paths, mount identities, backing keys, read-only flags, propagation roles, reference counts, and origins. Unmount removes a path from new lookup immediately. A detached mount with open references stays inspectable until the last reference closes. Checkpoints use an atomic temporary-file replacement and validate namespace ownership, tree structure, visible path uniqueness, propagation masters, and reference accounting before a reopened state becomes active.
+
+### Subtree clones
+
+A whole-namespace clone copies the entire tree. When a namespace is large and only
+one subtree is needed, `namespace clone SOURCE PATH NAME MODE` copies the visible
+tree rooted at `PATH` into a fresh namespace instead:
+
+- The clone's root is the copy of the anchor mount, and that copy has no parent,
+  so nothing in the new namespace points back at the source tree.
+- Descendants keep their paths relative to the anchor, names, backing keys,
+  read-only flags, generation counters, and `origin` links.
+- Shared peer groups inside the subtree are snapshotted: each group gets a fresh
+  identifier used consistently by every cloned member, so sharing still works
+  inside the clone while peer and slave propagation to the source namespace is
+  severed. A clone never joins the source's group, and the source's later mounts
+  or unmounts of same-named paths do not change the clone's view. A slave of a
+  master group not defined inside the subtree becomes private.
+- `shared` keeps those snapshotted groups; `private` demotes every cloned mount
+  to private propagation, exactly like a whole-namespace private clone.
+- The operation is transactional: namespace, mount, and peer-group identifiers are
+  counted before anything is allocated. If capacity is insufficient the command
+  fails with a capacity error, consumes no identifiers, and leaves no partial
+  mounts or namespace behind.
 
 ## Performance workload
 

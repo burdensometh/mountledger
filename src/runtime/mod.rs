@@ -115,12 +115,61 @@ impl Ledger {
             }
             Some("clone") if args.len() == 4 => {
                 let source = namespace::namespace_by_name(&self.state, &args[1])?;
+                // A clone is headlined by a path or by a mode. A bare
+                // `clone SOURCE PATH NAME` is the subtree form with `shared`
+                // semantics, so an explicit `shared|private` is not required.
+                if args[2].starts_with('/') {
+                    let id = namespace::clone_subtree(
+                        &mut self.state,
+                        source,
+                        &args[2],
+                        &args[3],
+                        namespace::CloneMode::Shared,
+                    )?;
+                    return Ok(CommandOutput::one(
+                        "namespace",
+                        format!("namespace={id} name={}", args[3]),
+                    ));
+                }
                 let mode = namespace::CloneMode::decode(&args[3])?;
                 let id = namespace::clone_namespace(&mut self.state, source, &args[2], mode)?;
                 Ok(CommandOutput::one("namespace", format!("namespace={id} name={}", args[2])))
             }
+            Some("clone") if args.len() == 5 => {
+                let source = namespace::namespace_by_name(&self.state, &args[1])?;
+                // Accept both `clone SOURCE PATH NAME MODE` and
+                // `clone SOURCE NAME PATH MODE`; a namespace name can never
+                // start with '/', so the path is unambiguous.
+                let (path, name, mode_arg) = if args[2].starts_with('/') {
+                    (&args[2], &args[3], &args[4])
+                } else {
+                    (&args[3], &args[2], &args[4])
+                };
+                let mode = namespace::CloneMode::decode(mode_arg)?;
+                let id = namespace::clone_subtree(&mut self.state, source, path, name, mode)?;
+                Ok(CommandOutput::one("namespace", format!("namespace={id} name={name}")))
+            }
+            Some(subcommand) if subcommand == "clone-subtree" || subcommand == "subtree-clone" => {
+                match (args.get(2), args.get(4)) {
+                    (Some(path), Some(mode)) if path.starts_with('/') && args.len() == 5 => {
+                        let source = namespace::namespace_by_name(&self.state, &args[1])?;
+                        let mode = namespace::CloneMode::decode(mode)?;
+                        let id = namespace::clone_subtree(&mut self.state, source, path, &args[3], mode)?;
+                        Ok(CommandOutput::one("namespace", format!("namespace={id} name={}", args[3])))
+                    }
+                    (Some(name), Some(mode)) if !name.starts_with('/') && args.len() == 5 => {
+                        let source = namespace::namespace_by_name(&self.state, &args[1])?;
+                        let mode = namespace::CloneMode::decode(mode)?;
+                        let id = namespace::clone_subtree(&mut self.state, source, &args[3], name, mode)?;
+                        Ok(CommandOutput::one("namespace", format!("namespace={id} name={name}")))
+                    }
+                    _ => Err(LedgerError::Command(
+                        "usage: namespace clone-subtree SOURCE PATH NAME shared|private".to_string(),
+                    )),
+                }
+            }
             _ => Err(LedgerError::Command(
-                "usage: namespace create NAME | namespace clone SOURCE NAME shared|private".to_string(),
+                "usage: namespace create NAME | namespace clone SOURCE NAME shared|private | namespace clone SOURCE PATH NAME shared|private".to_string(),
             )),
         }
     }

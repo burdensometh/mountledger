@@ -143,6 +143,7 @@ pub enum LedgerError {
     ReadOnlyParent(MountId),
     RootUnmount,
     HasChildren(MountId),
+    CapacityExceeded { requested: u64, available: u64 },
     CorruptCheckpoint(String),
     UnsupportedCheckpoint(u32),
     Failed(String),
@@ -170,6 +171,10 @@ impl fmt::Display for LedgerError {
             Self::ReadOnlyParent(id) => write!(f, "mount {id} is read-only"),
             Self::RootUnmount => write!(f, "namespace root cannot be unmounted"),
             Self::HasChildren(id) => write!(f, "mount {id} has visible children"),
+            Self::CapacityExceeded { requested, available } => write!(
+                f,
+                "capacity exceeded: need {requested} identifiers but only {available} remain"
+            ),
             Self::CorruptCheckpoint(message) => write!(f, "corrupt checkpoint: {message}"),
             Self::UnsupportedCheckpoint(version) => {
                 write!(f, "unsupported checkpoint version {version}")

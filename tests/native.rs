@@ -148,3 +148,155 @@ fn readonly_parent_rejects_local_child() {
     assert!(error.to_string().contains("read-only"));
 }
 
+#[test]
+fn subtree_clone_becomes_standalone_root() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create source");
+    run(&mut ledger, "mount source /srv volume op-srv");
+    run(&mut ledger, "mount source /srv/conf settings op-conf");
+    run(&mut ledger, "mount source /elsewhere other op-other");
+    run(&mut ledger, "namespace clone source /srv app shared");
+
+    let view = run(&mut ledger, "view app").join("\n");
+    assert!(view.contains("path=/ mount="), "clone root must be the subtree copy");
+    assert!(view.contains("path=/conf"), "subtree descendants are copied");
+    assert!(!view.contains("path=/srv"), "the anchor's old path is not recreated");
+    assert!(!view.contains("/elsewhere"), "siblings outside the subtree are not copied");
+    assert!(!ledger.state.mounts.values().any(|mount| {
+        mount.namespace == 2 && mount.parent.map(|parent| ledger.state.mounts[&parent].namespace != 2).unwrap_or(false)
+    }), "no cloned mount may point at a source parent");
+    assert!(ledger.execute("validate").is_ok());
+}
+
+#[test]
+fn subtree_clone_preserves_read_only_and_internal_shared_group() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create source");
+    run(&mut ledger, "mount source /srv volume op-srv");
+    run(&mut ledger, "mount source /srv/conf settings op-conf ro");
+    run(&mut ledger, "mount source /srv/data work op-data");
+    run(&mut ledger, "namespace clone source /srv/conf app shared");
+
+    let view = run(&mut ledger, "view app").join("\n");
+    assert!(view.contains("path=/ mount="), "the copied anchor becomes the root");
+    assert!(view.contains("ro=true"), "root keeps its read-only flag");
+    assert!(!view.contains("path=/data"), "only the subtree is copied");
+    assert!(ledger
+        .execute("mount app /child fs op-child")
+        .unwrap_err()
+        .to_string()
+        .contains("read-only"));
+    assert!(ledger.execute("validate").is_ok());
+}
+
+fn shared_group_of(ledger: &Ledger, namespace: &str, path: &str) -> u64 {
+    let ns = ledger
+        .state
+        .namespaces
+        .values()
+        .find(|namespace_entry| namespace_entry.name == namespace)
+        .unwrap()
+        .id;
+    let mount = mountledger::tree::resolve(&ledger.state, ns, path).unwrap();
+    match ledger.state.mounts[&mount].propagation {
+        mountledger::Propagation::Shared(group) => group,
+        other => panic!("expected shared, got {}", other.encode()),
+    }
+}
+
+#[test]
+fn subtree_clone_keeps_shared_group_internal_but_severed_from_source() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create source");
+    run(&mut ledger, "mount source /srv volume op-srv");
+    run(&mut ledger, "propagation source /srv shared");
+    let group = shared_group_of(&ledger, "source", "/srv");
+    // A second in-subtree member, plus one out-of-tree member of the same
+    // group that must not come along with the clone.
+    run(&mut ledger, &format!("mount source /srv/peer work op-peer shared:{group}"));
+    run(&mut ledger, &format!("mount source /outside member op-out shared:{group}"));
+    run(&mut ledger, "namespace clone source /srv app shared");
+
+    let view = run(&mut ledger, "view app").join("\n");
+    let cloned_root = shared_group_of(&ledger, "app", "/");
+    let cloned_peer = shared_group_of(&ledger, "app", "/peer");
+    assert_eq!(cloned_root, cloned_peer, "all cloned members join the same fresh group");
+    assert_ne!(cloned_root, group, "the clone must not reuse the source's group");
+    assert!(!view.contains(&format!("propagation=shared:{group}")),
+        "the out-of-tree member is not copied");
+    assert!(!view.contains("member"), "the out-of-tree member is not copied");
+
+    // Propagation inside the clone still fans out to both cloned peers.
+    let created = run(&mut ledger, &format!("mount app /new fs op-new shared:{cloned_root}"));
+    let clone_view = run(&mut ledger, "view app").join("\n");
+    assert!(clone_view.contains("path=/new"), "clone root receives the event");
+    assert!(clone_view.contains("path=/peer/new"), "cloned peer receives the event");
+    assert_eq!(created[0].matches(',').count() + 1, 2, "only the two clone members receive");
+    // The source keeps propagating on its own original group, never into the clone.
+    run(&mut ledger, "mount source /outside/z fs op-z");
+    let source_view = run(&mut ledger, "view source").join("\n");
+    assert!(source_view.contains("/srv/z"), "source group still works");
+    assert!(!run(&mut ledger, "view app").join("\n").contains("/z"), "source event does not reach the clone");
+    assert!(ledger.execute("validate").is_ok());
+}
+
+#[test]
+fn subtree_clone_severs_source_propagation() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create source");
+    run(&mut ledger, "propagation source / shared");
+    run(&mut ledger, "mount source /tree volume op-tree");
+    run(&mut ledger, "namespace clone source /tree app shared");
+    let before = run(&mut ledger, "view app").join("\n");
+
+    // Unmounting the same-named path in the source must not touch the clone.
+    run(&mut ledger, "unmount source /tree propagate");
+    assert_eq!(run(&mut ledger, "view app").join("\n"), before);
+    // New mounts in the source must not appear in the clone either.
+    run(&mut ledger, "mount source /later fs op-later");
+    assert!(!run(&mut ledger, "view app").join("\n").contains("/later"));
+}
+
+#[test]
+fn subtree_clone_capacity_failure_consumes_nothing() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create source");
+    run(&mut ledger, "mount source /srv volume op-srv");
+    run(&mut ledger, "mount source /srv/conf settings op-conf");
+    let before = ledger.state.clone();
+    // Leave fewer mount identifiers than the subtree needs.
+    ledger.state.next_mount = u64::MAX - 1;
+    let error = ledger
+        .execute("namespace clone source /srv app shared")
+        .unwrap_err();
+    assert!(error.to_string().contains("capacity"), "expected capacity error, got {error}");
+    assert_eq!(ledger.state.next_mount, u64::MAX - 1);
+    assert_eq!(ledger.state.next_namespace, before.next_namespace);
+    assert_eq!(ledger.state.next_peer, before.next_peer);
+    assert!(!ledger.state.namespaces.values().any(|namespace| namespace.name == "app"));
+    assert_eq!(
+        ledger.state.mounts.values().filter(|mount| mount.origin.is_some()).count(),
+        0,
+        "no cloned mount may be left behind"
+    );
+}
+
+#[test]
+fn subtree_clone_checkpoint_roundtrip_validates() {
+    let path = temp_file("subtree");
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create source");
+    run(&mut ledger, "mount source /srv volume op-srv");
+    run(&mut ledger, "propagation source /srv shared");
+    let group = shared_group_of(&ledger, "source", "/srv");
+    run(&mut ledger, &format!("mount source /srv/data work op-data shared:{group}"));
+    run(&mut ledger, "mount source /srv/locked secret op-locked ro");
+    run(&mut ledger, "namespace clone source /srv app shared");
+    run(&mut ledger, &format!("checkpoint {}", path.display()));
+    let mut reopened = Ledger::new();
+    run(&mut reopened, &format!("reopen {}", path.display()));
+    assert!(reopened.execute("validate").is_ok());
+    assert_eq!(run(&mut reopened, "view app"), run(&mut ledger, "view app"));
+    let _ = fs::remove_file(path);
+}
+
