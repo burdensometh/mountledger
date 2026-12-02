@@ -7,5 +7,6 @@ pub mod runtime;
 pub mod tree;
 
 pub use model::{LedgerError, MountId, NamespaceId, Propagation, RefId};
+pub use namespace::{clone_mixed, clone_mixed_namespace, CloneMode};
 pub use runtime::{CommandOutput, Ledger};
 
