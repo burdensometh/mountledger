@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use crate::model::{LedgerError, Mount, MountId, MountState, Namespace, NamespaceId, Propagation, State};
+use crate::model::{
+    LedgerError, Mount, MountId, MountState, Namespace, NamespaceId, NamespaceState, Propagation,
+    State,
+};
 use crate::tree;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +22,14 @@ impl CloneMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainOutcome {
+    pub namespace: NamespaceId,
+    pub detached: Vec<MountId>,
+    pub refs: u64,
+    pub retired: bool,
+}
+
 pub fn namespace_by_name(state: &State, name: &str) -> Result<NamespaceId, LedgerError> {
     state
         .namespaces
@@ -26,6 +37,19 @@ pub fn namespace_by_name(state: &State, name: &str) -> Result<NamespaceId, Ledge
         .find(|namespace| namespace.name == name)
         .map(|namespace| namespace.id)
         .ok_or_else(|| LedgerError::NamespaceNameNotFound(name.to_string()))
+}
+
+/// A draining namespace rejects every request that could establish a new
+/// reference or attach a new mount: open, mount, clone and propagation changes.
+pub fn ensure_active(state: &State, namespace: NamespaceId) -> Result<(), LedgerError> {
+    let entry = state
+        .namespaces
+        .get(&namespace)
+        .ok_or(LedgerError::NamespaceNotFound(namespace))?;
+    match entry.state {
+        NamespaceState::Active => Ok(()),
+        NamespaceState::Draining => Err(LedgerError::NamespaceDraining(entry.name.clone())),
+    }
 }
 
 pub fn create(state: &mut State, name: &str) -> Result<NamespaceId, LedgerError> {
@@ -58,6 +82,7 @@ pub fn create(state: &mut State, name: &str) -> Result<NamespaceId, LedgerError>
             id: namespace_id,
             name: name.to_string(),
             root: mount_id,
+            state: NamespaceState::Active,
         },
     );
     Ok(namespace_id)
@@ -69,6 +94,7 @@ pub fn clone_namespace(
     name: &str,
     mode: CloneMode,
 ) -> Result<NamespaceId, LedgerError> {
+    ensure_active(state, source)?;
     if state.namespaces.values().any(|namespace| namespace.name == name) {
         return Err(LedgerError::NamespaceExists(name.to_string()));
     }
@@ -117,8 +143,103 @@ pub fn clone_namespace(
             id: new_namespace,
             name: name.to_string(),
             root: new_root,
+            state: NamespaceState::Active,
         },
     );
     Ok(new_namespace)
+}
+
+/// Begin draining a namespace. Every visible mount is detached at once, so the
+/// paths disappear from new lookup while mounts carrying open references stay
+/// inspectable on their old identity. The namespace name remains reserved: a
+/// same-name replacement is rejected until the last old reference closes.
+pub fn drain(state: &mut State, name: &str) -> Result<DrainOutcome, LedgerError> {
+    let namespace = namespace_by_name(state, name)?;
+    ensure_active(state, namespace)?;
+    let mount_ids: Vec<MountId> = state
+        .mounts
+        .values()
+        .filter(|mount| mount.namespace == namespace)
+        .map(|mount| mount.id)
+        .collect();
+    let root = state
+        .namespaces
+        .get(&namespace)
+        .ok_or(LedgerError::NamespaceNotFound(namespace))?
+        .root;
+    let mut detached = Vec::new();
+    let mut reclaimed = Vec::new();
+    for id in &mount_ids {
+        let entry = state.mounts.get_mut(id).expect("drain target exists");
+        if entry.state == MountState::Visible {
+            entry.state = MountState::Detached;
+            detached.push(*id);
+        }
+        // The root never carries open references but must survive as the
+        // draining placeholder until finalize removes the whole namespace.
+        if entry.refs == 0 && *id != root {
+            reclaimed.push(*id);
+        }
+    }
+    for id in &reclaimed {
+        state.mounts.remove(id);
+    }
+    state
+        .namespaces
+        .get_mut(&namespace)
+        .expect("drain namespace exists")
+        .state = NamespaceState::Draining;
+    let refs = drain_ref_count(state, namespace);
+    let retired = if refs == 0 {
+        finalize(state, namespace);
+        true
+    } else {
+        false
+    };
+    Ok(DrainOutcome {
+        namespace,
+        detached,
+        refs,
+        retired,
+    })
+}
+
+/// Finalize a draining namespace once the last old reference has been released.
+/// All surviving detached mounts and the namespace record are removed together,
+/// freeing the name and guaranteeing the next same-name create gets a fresh
+/// namespace identity and fresh mount identities.
+pub fn finalize_if_drained(state: &mut State, namespace: NamespaceId) -> bool {
+    let is_draining = state
+        .namespaces
+        .get(&namespace)
+        .is_some_and(|entry| entry.state == NamespaceState::Draining);
+    if is_draining && drain_ref_count(state, namespace) == 0 {
+        finalize(state, namespace);
+        true
+    } else {
+        false
+    }
+}
+
+fn drain_ref_count(state: &State, namespace: NamespaceId) -> u64 {
+    state
+        .mounts
+        .values()
+        .filter(|mount| mount.namespace == namespace)
+        .map(|mount| mount.refs)
+        .sum()
+}
+
+fn finalize(state: &mut State, namespace: NamespaceId) {
+    let ids: Vec<MountId> = state
+        .mounts
+        .values()
+        .filter(|mount| mount.namespace == namespace)
+        .map(|mount| mount.id)
+        .collect();
+    for id in ids {
+        state.mounts.remove(&id);
+    }
+    state.namespaces.remove(&namespace);
 }
 

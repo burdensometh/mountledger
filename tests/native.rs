@@ -148,3 +148,140 @@ fn readonly_parent_rejects_local_child() {
     assert!(error.to_string().contains("read-only"));
 }
 
+#[test]
+fn draining_namespace_keeps_old_refs_but_rejects_new_ones() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create n");
+    run(&mut ledger, "mount n /data volume op-data");
+    let reference = run(&mut ledger, "open n /data")[0].split('=').nth(1).unwrap().to_string();
+    let drain = run(&mut ledger, "namespace drain n");
+    assert!(drain[0].contains("retired=false"), "drain must wait on the old reference: {}", drain[0]);
+    // The path leaves new lookup immediately.
+    assert!(ledger.execute("open n /data").unwrap_err().to_string().contains("draining"));
+    // The old reference still reads the original mount and its old identity.
+    let inspection = run(&mut ledger, &format!("inspect-ref {reference}"));
+    assert!(inspection[0].contains("fs=volume"));
+    assert!(inspection[0].contains("state=detached"));
+    // The view exposes the lifecycle state and no visible data path.
+    let view = run(&mut ledger, "view n").join("\n");
+    assert!(view.contains("state=draining"));
+    assert!(!view.contains("path=/data"));
+    // Only after the last old reference closes does the namespace identity go away.
+    let close = run(&mut ledger, &format!("close {reference}"));
+    assert!(close[0].contains("reclaimed=true"));
+    assert!(ledger.execute("view n").is_err());
+}
+
+#[test]
+fn drained_name_is_reserved_until_last_ref_then_reused_with_new_identity() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create n");
+    run(&mut ledger, "mount n /data old op-old");
+    let reference = run(&mut ledger, "open n /data")[0].split('=').nth(1).unwrap().to_string();
+    run(&mut ledger, "namespace drain n");
+    // A same-name replacement cannot steal the path while old refs are pending.
+    assert!(ledger.execute("namespace create n").unwrap_err().to_string().contains("already exists"));
+    run(&mut ledger, &format!("close {reference}"));
+    let created = run(&mut ledger, "namespace create n");
+    let new_id: u64 = created[0]
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("namespace="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(new_id, 1, "reused name must receive a fresh namespace identity");
+    let view = run(&mut ledger, "view n").join("\n");
+    assert!(view.contains("state=active"));
+    assert!(!view.contains("path=/data"), "old subtree must not survive the new identity");
+    // The new namespace mounts and opens normally under the reused name.
+    run(&mut ledger, "mount n /data fresh op-fresh");
+    let fresh_ref = run(&mut ledger, "open n /data")[0].split('=').nth(1).unwrap().to_string();
+    assert!(run(&mut ledger, &format!("inspect-ref {fresh_ref}"))[0].contains("fs=fresh"));
+}
+
+#[test]
+fn drain_blocks_shared_propagation_while_other_peers_keep_receiving() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create source");
+    run(&mut ledger, "propagation source / shared");
+    run(&mut ledger, "namespace clone source peer-a shared");
+    run(&mut ledger, "namespace clone source peer-b shared");
+    run(&mut ledger, "mount source /before fs-before op-before");
+    assert!(run(&mut ledger, "view peer-a").join("\n").contains("/before"));
+    run(&mut ledger, "open peer-a /before");
+    run(&mut ledger, "namespace drain peer-a");
+    // New fan-out skips the draining peer but still reaches every active peer.
+    run(&mut ledger, "mount source /after fs-after op-after");
+    assert!(!run(&mut ledger, "view peer-a").join("\n").contains("/after"));
+    assert!(run(&mut ledger, "view peer-b").join("\n").contains("/after"));
+    assert!(run(&mut ledger, "view source").join("\n").contains("/after"));
+    // Local mount and propagation changes are refused on the draining peer.
+    assert!(ledger.execute("mount peer-a /local fs-local op-local").unwrap_err().to_string().contains("draining"));
+    assert!(ledger.execute("propagation peer-a / private").unwrap_err().to_string().contains("draining"));
+    assert!(ledger.execute("namespace clone peer-a copy shared").unwrap_err().to_string().contains("draining"));
+}
+
+#[test]
+fn drain_without_open_refs_retires_the_namespace_immediately() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create n");
+    run(&mut ledger, "mount n /data volume op-data");
+    let drain = run(&mut ledger, "namespace drain n");
+    assert!(drain[0].contains("retired=true"), "{}", drain[0]);
+    assert!(ledger.execute("view n").is_err());
+    // Every old mount identity was reclaimed, so the name is free right away.
+    let created = run(&mut ledger, "namespace create n");
+    assert!(created[0].starts_with("namespace="));
+}
+
+#[test]
+fn draining_state_and_old_refs_survive_checkpoint_reopen() {
+    let path = temp_file("drain");
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create n");
+    run(&mut ledger, "mount n /data volume op-data");
+    let reference = run(&mut ledger, "open n /data")[0].split('=').nth(1).unwrap().to_string();
+    run(&mut ledger, "namespace drain n");
+    run(&mut ledger, &format!("checkpoint {}", path.display()));
+    let mut reopened = Ledger::new();
+    run(&mut reopened, &format!("reopen {}", path.display()));
+    // Reopen still waits on the same batch of old references.
+    assert!(run(&mut reopened, &format!("inspect-ref {reference}"))[0].contains("state=detached"));
+    assert!(reopened.execute("open n /data").unwrap_err().to_string().contains("draining"));
+    assert!(reopened.execute("namespace create n").unwrap_err().to_string().contains("already exists"));
+    let close = run(&mut reopened, &format!("close {reference}"));
+    assert!(close[0].contains("reclaimed=true"));
+    assert!(reopened.execute("view n").is_err());
+    let created = run(&mut reopened, "namespace create n");
+    assert!(created[0].starts_with("namespace="));
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn multiple_old_refs_retire_namespace_only_after_the_final_close() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create n");
+    run(&mut ledger, "mount n /a fs-a op-a");
+    run(&mut ledger, "mount n /b fs-b op-b");
+    let ref_a = run(&mut ledger, "open n /a")[0].split('=').nth(1).unwrap().to_string();
+    let ref_b = run(&mut ledger, "open n /b")[0].split('=').nth(1).unwrap().to_string();
+    run(&mut ledger, "namespace drain n");
+    run(&mut ledger, &format!("close {ref_a}"));
+    // One old reference remains, so the name must still be held.
+    assert!(ledger.execute("namespace create n").unwrap_err().to_string().contains("already exists"));
+    assert!(run(&mut ledger, &format!("inspect-ref {ref_b}"))[0].contains("fs=fs-b"));
+    run(&mut ledger, &format!("close {ref_b}"));
+    assert!(ledger.execute("view n").is_err());
+    assert!(run(&mut ledger, "namespace create n")[0].starts_with("namespace="));
+}
+
+#[test]
+fn validate_accepts_draining_namespace_while_refs_are_pending() {
+    let mut ledger = Ledger::new();
+    run(&mut ledger, "namespace create n");
+    run(&mut ledger, "mount n /data volume op-data");
+    run(&mut ledger, "open n /data");
+    run(&mut ledger, "namespace drain n");
+    run(&mut ledger, "validate");
+}
+

@@ -3,11 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::model::{
-    LedgerError, Mount, MountState, Namespace, OpenRef, OperationRecord, Propagation, State,
+    LedgerError, Mount, MountState, Namespace, NamespaceState, OpenRef, OperationRecord,
+    Propagation, State,
 };
 use crate::tree;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 fn escape(value: &str) -> String {
     let mut output = String::new();
@@ -55,10 +56,11 @@ pub fn encode(state: &State) -> String {
     )];
     for namespace in state.namespaces.values() {
         lines.push(format!(
-            "N\t{}\t{}\t{}",
+            "N\t{}\t{}\t{}\t{}",
             namespace.id,
             escape(&namespace.name),
-            namespace.root
+            namespace.root,
+            namespace.state.encode()
         ));
     }
     for mount in state.mounts.values() {
@@ -114,7 +116,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
         return Err(LedgerError::CorruptCheckpoint("missing header".to_string()));
     }
     let version: u32 = number(field(&header, 1, 1)?, "version", 1)?;
-    if version != 1 && version != VERSION {
+    if version != 1 && version != 2 && version != VERSION {
         return Err(LedgerError::UnsupportedCheckpoint(version));
     }
     let mut state = State {
@@ -136,10 +138,16 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
         let fields: Vec<_> = raw.split('\t').collect();
         match field(&fields, 0, line)? {
             "N" => {
+                let ns_state = if version < 3 {
+                    NamespaceState::Active
+                } else {
+                    NamespaceState::decode(field(&fields, 4, line)?)?
+                };
                 let namespace = Namespace {
                     id: number(field(&fields, 1, line)?, "namespace id", line)?,
                     name: unescape(field(&fields, 2, line)?)?,
                     root: number(field(&fields, 3, line)?, "root mount", line)?,
+                    state: ns_state,
                 };
                 if state.namespaces.insert(namespace.id, namespace).is_some() {
                     return Err(LedgerError::CorruptCheckpoint(format!(
@@ -187,7 +195,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                     return Err(LedgerError::CorruptCheckpoint(format!("line {line} duplicate mount")));
                 }
             }
-            "R" if version == VERSION => {
+            "R" if version >= 2 => {
                 let reference = OpenRef {
                     id: number(field(&fields, 1, line)?, "reference id", line)?,
                     mount: number(field(&fields, 2, line)?, "reference mount", line)?,
@@ -195,7 +203,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                 };
                 state.refs.insert(reference.id, reference);
             }
-            "O" if version == VERSION => {
+            "O" if version >= 2 => {
                 let operation = unescape(field(&fields, 1, line)?)?;
                 let mounts = if field(&fields, 2, line)?.is_empty() {
                     Vec::new()
@@ -235,7 +243,19 @@ pub fn validate(state: &State) -> Result<(), LedgerError> {
         let root = state.mounts.get(&namespace.root).ok_or_else(|| {
             LedgerError::CorruptCheckpoint(format!("namespace {} root is missing", namespace.id))
         })?;
-        if root.namespace != namespace.id || root.parent.is_some() || root.state != MountState::Visible {
+        if root.namespace != namespace.id || root.parent.is_some() {
+            return Err(LedgerError::CorruptCheckpoint(format!(
+                "namespace {} has invalid root {}",
+                namespace.id, namespace.root
+            )));
+        }
+        // A draining namespace detaches its whole subtree, including the root;
+        // an active namespace must keep an attached, visible root.
+        let root_ok = match namespace.state {
+            NamespaceState::Active => root.state == MountState::Visible,
+            NamespaceState::Draining => root.state == MountState::Detached,
+        };
+        if !root_ok {
             return Err(LedgerError::CorruptCheckpoint(format!(
                 "namespace {} has invalid root {}",
                 namespace.id, namespace.root
@@ -244,9 +264,19 @@ pub fn validate(state: &State) -> Result<(), LedgerError> {
         roots.insert(namespace.root, namespace.id);
     }
     for mount in state.mounts.values() {
-        if !state.namespaces.contains_key(&mount.namespace) {
+        let namespace = state
+            .namespaces
+            .get(&mount.namespace)
+            .ok_or_else(|| {
+                LedgerError::CorruptCheckpoint(format!(
+                    "mount {} has unknown namespace {}",
+                    mount.id, mount.namespace
+                ))
+            })?;
+        // Draining namespaces contain only detached survivors held by old refs.
+        if namespace.state == NamespaceState::Draining && mount.state != MountState::Detached {
             return Err(LedgerError::CorruptCheckpoint(format!(
-                "mount {} has unknown namespace {}",
+                "mount {} stays visible in draining namespace {}",
                 mount.id, mount.namespace
             )));
         }

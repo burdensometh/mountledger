@@ -119,6 +119,9 @@ pub fn visible_children(state: &State, parent: MountId) -> Vec<MountId> {
 
 pub fn subtree_preorder(state: &State, root: MountId) -> Vec<MountId> {
     fn walk(state: &State, id: MountId, output: &mut Vec<MountId>) {
+        if !state.mounts.contains_key(&id) {
+            return;
+        }
         output.push(id);
         for child in visible_children(state, id) {
             walk(state, child, output);

@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::model::{
-    LedgerError, Mount, MountId, MountState, OperationId, OperationRecord, PeerGroupId, Propagation,
-    State,
+    LedgerError, Mount, MountId, MountState, OperationId, OperationRecord, PeerGroupId,
+    Propagation, State,
 };
-use crate::tree;
+use crate::{namespace, tree};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEvent {
@@ -93,6 +93,11 @@ fn receivers(state: &State, source_parent: MountId) -> Result<Vec<MountId>, Ledg
     let mut targets = BTreeSet::from([source_parent]);
     if let Propagation::Shared(group) = source.propagation {
         for mount in state.mounts.values() {
+            // Draining namespaces hold only detached mounts; skip them so a
+            // shared or slave peer under drain cannot receive new mounts.
+            if mount.state != MountState::Visible {
+                continue;
+            }
             match mount.propagation {
                 Propagation::Shared(peer) if peer == group => {
                     targets.insert(mount.id);
@@ -120,6 +125,7 @@ pub fn mount(
     if let Some(record) = state.operations.get(operation) {
         return Ok(record.mounts.clone());
     }
+    namespace::ensure_active(state, namespace)?;
     let (parent_path, name) = tree::split_parent(path)?;
     let source_parent = tree::resolve(state, namespace, &parent_path)?;
     if state.mounts[&source_parent].read_only {

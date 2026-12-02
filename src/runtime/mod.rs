@@ -63,7 +63,9 @@ impl Ledger {
             "view" => {
                 exact(&words, 2)?;
                 let ns = namespace::namespace_by_name(&self.state, &words[1])?;
+                let state = self.state.namespaces[&ns].state.encode();
                 let mut lines = Vec::new();
+                lines.push(format!("namespace={} state={}", words[1], state));
                 for (path, mount) in tree::namespace_view(&self.state, ns)? {
                     lines.push(format!(
                         "path={} mount={} fs={} ro={} propagation={} state={} refs={} origin={}",
@@ -119,8 +121,21 @@ impl Ledger {
                 let id = namespace::clone_namespace(&mut self.state, source, &args[2], mode)?;
                 Ok(CommandOutput::one("namespace", format!("namespace={id} name={}", args[2])))
             }
+            Some("drain") if args.len() == 2 => {
+                let outcome = namespace::drain(&mut self.state, &args[1])?;
+                Ok(CommandOutput::one(
+                    "drain",
+                    format!(
+                        "namespace={} detached={} refs={} retired={}",
+                        outcome.namespace,
+                        join_ids(&outcome.detached),
+                        outcome.refs,
+                        outcome.retired
+                    ),
+                ))
+            }
             _ => Err(LedgerError::Command(
-                "usage: namespace create NAME | namespace clone SOURCE NAME shared|private".to_string(),
+                "usage: namespace create NAME | namespace clone SOURCE NAME shared|private | namespace drain NAME".to_string(),
             )),
         }
     }
@@ -159,6 +174,7 @@ impl Ledger {
             ));
         }
         let namespace = namespace::namespace_by_name(&self.state, &args[0])?;
+        namespace::ensure_active(&self.state, namespace)?;
         let mount = tree::resolve(&self.state, namespace, &args[1])?;
         let value = match args[2].as_str() {
             "private" => { propagation::make_private(&mut self.state, mount)?; "private".to_string() }

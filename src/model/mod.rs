@@ -64,11 +64,35 @@ impl MountState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespaceState {
+    Active,
+    Draining,
+}
+
+impl NamespaceState {
+    pub fn encode(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Draining => "draining",
+        }
+    }
+
+    pub fn decode(value: &str) -> Result<Self, LedgerError> {
+        match value {
+            "active" => Ok(Self::Active),
+            "draining" => Ok(Self::Draining),
+            _ => Err(LedgerError::InvalidState(value.to_string())),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Namespace {
     pub id: NamespaceId,
     pub name: String,
     pub root: MountId,
+    pub state: NamespaceState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +157,7 @@ pub enum LedgerError {
     NamespaceNotFound(NamespaceId),
     NamespaceNameNotFound(String),
     NamespaceExists(String),
+    NamespaceDraining(String),
     MountNotFound(MountId),
     PathNotFound { namespace: NamespaceId, path: String },
     PathExists { namespace: NamespaceId, path: String },
@@ -156,6 +181,7 @@ impl fmt::Display for LedgerError {
             Self::NamespaceNotFound(id) => write!(f, "namespace {id} not found"),
             Self::NamespaceNameNotFound(name) => write!(f, "namespace {name} not found"),
             Self::NamespaceExists(name) => write!(f, "namespace {name} already exists"),
+            Self::NamespaceDraining(name) => write!(f, "namespace {name} is draining"),
             Self::MountNotFound(id) => write!(f, "mount {id} not found"),
             Self::PathNotFound { namespace, path } => {
                 write!(f, "path {path} not found in namespace {namespace}")

@@ -1,7 +1,8 @@
 use crate::model::{LedgerError, MountId, MountState, OpenRef, RefId, State};
-use crate::{propagation, tree};
+use crate::{namespace, propagation, tree};
 
 pub fn open(state: &mut State, namespace: u64, path: &str) -> Result<RefId, LedgerError> {
+    namespace::ensure_active(state, namespace)?;
     let mount_id = tree::resolve(state, namespace, path)?;
     let generation = state.mounts[&mount_id].generation;
     let id = state.next_ref;
@@ -52,9 +53,13 @@ pub fn close(state: &mut State, reference: RefId) -> Result<bool, LedgerError> {
     mount.refs -= 1;
     let reclaim = mount.refs == 0 && mount.state == MountState::Detached;
     let mount_id = mount.id;
+    let namespace = mount.namespace;
     if reclaim {
         state.mounts.remove(&mount_id);
     }
+    // When this was the last old reference on a draining namespace, the name
+    // becomes reusable and the namespace identity is retired for good.
+    namespace::finalize_if_drained(state, namespace);
     Ok(reclaim)
 }
 
