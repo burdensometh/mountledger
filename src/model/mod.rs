@@ -79,11 +79,22 @@ pub struct Mount {
     pub name: String,
     pub fs_key: String,
     pub read_only: bool,
+    /// Temporary read-only overlay used by freeze. It never changes the
+    /// intrinsic `read_only` bit, so thaw can restore each mount exactly.
+    pub frozen: bool,
     pub propagation: Propagation,
     pub state: MountState,
     pub refs: u64,
     pub generation: u64,
     pub origin: Option<MountId>,
+}
+
+impl Mount {
+    /// Effective writability: an intrinsic read-only mount stays read-only,
+    /// and a frozen subtree is read-only for every holder while restricted.
+    pub fn effective_read_only(&self) -> bool {
+        self.read_only || self.frozen
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

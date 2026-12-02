@@ -1,3 +1,4 @@
+pub mod freeze;
 pub mod model;
 pub mod namespace;
 pub mod propagation;

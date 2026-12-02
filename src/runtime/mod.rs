@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::model::{LedgerError, Propagation, State};
-use crate::{namespace, propagation, recovery, refs, tree};
+use crate::{freeze, namespace, propagation, recovery, refs, tree};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
@@ -60,21 +60,35 @@ impl Ledger {
                 let mounts = refs::unmount(&mut self.state, ns, &words[2], propagate)?;
                 Ok(CommandOutput::one("unmount", format!("mounts={}", join_ids(&mounts))))
             }
+            "freeze" | "thaw" | "unfreeze" => {
+                exact(&words, 3)?;
+                let ns = namespace::namespace_by_name(&self.state, &words[1])?;
+                let mounts = if words[0] == "freeze" {
+                    freeze::freeze(&mut self.state, ns, &words[2])?
+                } else {
+                    freeze::thaw(&mut self.state, ns, &words[2])?
+                };
+                Ok(CommandOutput::one(
+                    if words[0] == "freeze" { "freeze" } else { "thaw" },
+                    format!("mounts={}", join_ids(&mounts)),
+                ))
+            }
             "view" => {
                 exact(&words, 2)?;
                 let ns = namespace::namespace_by_name(&self.state, &words[1])?;
                 let mut lines = Vec::new();
                 for (path, mount) in tree::namespace_view(&self.state, ns)? {
                     lines.push(format!(
-                        "path={} mount={} fs={} ro={} propagation={} state={} refs={} origin={}",
+                        "path={} mount={} fs={} ro={} propagation={} state={} refs={} origin={} frozen={}",
                         path,
                         mount.id,
                         mount.fs_key,
-                        mount.read_only,
+                        mount.effective_read_only(),
                         mount.propagation.encode(),
                         mount.state.encode(),
                         mount.refs,
-                        mount.origin.map(|id| id.to_string()).unwrap_or_else(|| "-".to_string())
+                        mount.origin.map(|id| id.to_string()).unwrap_or_else(|| "-".to_string()),
+                        mount.frozen
                     ));
                 }
                 Ok(CommandOutput { kind: "view".to_string(), lines })

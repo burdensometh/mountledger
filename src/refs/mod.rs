@@ -27,12 +27,14 @@ pub fn inspect(state: &State, reference: RefId) -> Result<String, LedgerError> {
         )));
     }
     Ok(format!(
-        "ref={} mount={} generation={} fs={} state={} refs={}",
+        "ref={} mount={} generation={} fs={} state={} ro={} frozen={} refs={}",
         reference,
         mount.id,
         mount.generation,
         mount.fs_key,
         mount.state.encode(),
+        mount.effective_read_only(),
+        mount.frozen,
         mount.refs
     ))
 }

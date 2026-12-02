@@ -122,7 +122,7 @@ pub fn mount(
     }
     let (parent_path, name) = tree::split_parent(path)?;
     let source_parent = tree::resolve(state, namespace, &parent_path)?;
-    if state.mounts[&source_parent].read_only {
+    if state.mounts[&source_parent].effective_read_only() {
         return Err(LedgerError::ReadOnlyParent(source_parent));
     }
     if tree::resolve(state, namespace, path).is_ok() {
@@ -161,7 +161,7 @@ pub fn mount(
         }
         let id = state.next_mount;
         state.next_mount += 1;
-        let target_read_only = event.read_only || parent_mount.read_only;
+        let target_read_only = event.read_only || parent_mount.effective_read_only();
         state.mounts.insert(
             id,
             Mount {
@@ -171,6 +171,7 @@ pub fn mount(
                 name: event.name.clone(),
                 fs_key: event.fs_key.clone(),
                 read_only: target_read_only,
+                frozen: false,
                 propagation: event.propagation,
                 state: MountState::Visible,
                 refs: 0,

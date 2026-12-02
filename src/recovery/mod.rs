@@ -7,7 +7,7 @@ use crate::model::{
 };
 use crate::tree;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 fn escape(value: &str) -> String {
     let mut output = String::new();
@@ -63,7 +63,7 @@ pub fn encode(state: &State) -> String {
     }
     for mount in state.mounts.values() {
         lines.push(format!(
-            "M\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "M\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             mount.id,
             mount.namespace,
             mount.parent.map(|id| id.to_string()).unwrap_or_else(|| "-".to_string()),
@@ -75,7 +75,8 @@ pub fn encode(state: &State) -> String {
             mount.refs,
             mount.generation,
             mount.origin.map(|id| id.to_string()).unwrap_or_else(|| "-".to_string()),
-            tree::path_of(state, mount.id).unwrap_or_else(|_| "?".to_string())
+            tree::path_of(state, mount.id).unwrap_or_else(|_| "?".to_string()),
+            u8::from(mount.frozen)
         ));
     }
     for reference in state.refs.values() {
@@ -114,7 +115,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
         return Err(LedgerError::CorruptCheckpoint("missing header".to_string()));
     }
     let version: u32 = number(field(&header, 1, 1)?, "version", 1)?;
-    if version != 1 && version != VERSION {
+    if version != 1 && version != 2 && version != VERSION {
         return Err(LedgerError::UnsupportedCheckpoint(version));
     }
     let mut state = State {
@@ -177,6 +178,11 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                     name: unescape(field(&fields, 4, line)?)?,
                     fs_key: unescape(field(&fields, 5, line)?)?,
                     read_only: field(&fields, 6, line)? == "1",
+                    frozen: if version == VERSION {
+                        field(&fields, 13, line)? == "1"
+                    } else {
+                        false
+                    },
                     propagation,
                     state: MountState::decode(field(&fields, state_index, line)?)?,
                     refs: number(field(&fields, refs_index, line)?, "reference count", line)?,
