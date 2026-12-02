@@ -225,6 +225,9 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
             .max()
             .unwrap_or(1);
     }
+    // Checkpoints only persist the mount table; the derived indexes are rebuilt
+    // from it so reopened receiver sets match a full-table scan exactly.
+    crate::propagation::rebuild_indexes(&mut state);
     validate(&state)?;
     Ok(state)
 }

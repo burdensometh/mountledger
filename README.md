@@ -34,10 +34,20 @@ The line protocol also accepts commands on standard input. Names and paths may b
 
 ## Performance workload
 
-`tools/workload.rs` is a repeatable propagation workload with an independent correctness condition: after `N` source mounts, both peer views must have exactly `N + 1` visible entries. It can be compiled against the library without adding dependencies:
+`tools/workload.rs` is a repeatable propagation workload with an independent correctness condition: after `N` source mounts, both peer views must have exactly `N + 1` visible entries. It compiles against the library without adding dependencies:
 
 ```sh
-rustc --edition=2021 tools/workload.rs -L target/debug/deps --extern mountledger=target/debug/libmountledger.rlib -o target/workload
-target/workload 2000
+cargo run --example workload -- 2000
 ```
+
+The same workload then mounts the tracked shared group alongside increasing numbers of unrelated shared mount groups and reports `inspections_per_propagation`, fed by the runtime-only `State::propagation_inspections` counter. Receiver resolution is backed by three derived indexes (`peer_members`, `slave_members`, `child_by_name`) rather than a scan of the whole mount table, so the number of mounts inspected for one propagation stays constant while the mount table grows:
+
+```text
+unrelated_groups=0    total_mounts=2    inspections_per_propagation=3
+unrelated_groups=50   total_mounts=52   inspections_per_propagation=3
+unrelated_groups=500  total_mounts=502  inspections_per_propagation=3
+unrelated_groups=2000 total_mounts=2002 inspections_per_propagation=3
+```
+
+The indexes are maintained incrementally on every propagation role change, mount, unmount, reclaim and namespace clone. Checkpoints persist only the mount table; on `reopen` the indexes are rebuilt from it and every receiver set is checked against the full-table reference (`propagation::reference_receivers`) by the recovery tests.
 

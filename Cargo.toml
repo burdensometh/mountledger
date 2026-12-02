@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "mountledger"
 path = "src/main.rs"
 
+[[example]]
+name = "workload"
+path = "tools/workload.rs"
+
 [profile.release]
 lto = "thin"
 

@@ -110,6 +110,16 @@ pub struct State {
     pub refs: BTreeMap<RefId, OpenRef>,
     pub operations: BTreeMap<OperationId, OperationRecord>,
     pub failpoints: BTreeSet<String>,
+    /// Derived index: peer group id -> visible mounts that are `Shared(group)`.
+    /// Rebuilt after recovery and maintained incrementally on every role change.
+    pub peer_members: BTreeMap<PeerGroupId, BTreeSet<MountId>>,
+    /// Derived index: master group id -> visible mounts that are `Slave { master }`.
+    pub slave_members: BTreeMap<PeerGroupId, BTreeSet<MountId>>,
+    /// Derived index: visible parent mount -> child name -> child mount.
+    pub child_by_name: BTreeMap<MountId, BTreeMap<String, MountId>>,
+    /// Runtime-only instrumentation (not part of checkpoints): number of mounts
+    /// inspected by the propagation subsystem while resolving receiver sets.
+    pub propagation_inspections: u64,
 }
 
 impl Default for State {
@@ -124,6 +134,10 @@ impl Default for State {
             refs: BTreeMap::new(),
             operations: BTreeMap::new(),
             failpoints: BTreeSet::new(),
+            peer_members: BTreeMap::new(),
+            slave_members: BTreeMap::new(),
+            child_by_name: BTreeMap::new(),
+            propagation_inspections: 0,
         }
     }
 }

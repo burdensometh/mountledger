@@ -93,22 +93,21 @@ pub fn clone_namespace(
             CloneMode::Shared => old.propagation,
             CloneMode::Private => Propagation::Private,
         };
-        state.mounts.insert(
+        let new_mount = Mount {
             id,
-            Mount {
-                id,
-                namespace: new_namespace,
-                parent: old.parent.map(|parent| mapping[&parent]),
-                name: old.name,
-                fs_key: old.fs_key,
-                read_only: old.read_only,
-                propagation,
-                state: MountState::Visible,
-                refs: 0,
-                generation: old.generation,
-                origin: Some(old.id),
-            },
-        );
+            namespace: new_namespace,
+            parent: old.parent.map(|parent| mapping[&parent]),
+            name: old.name,
+            fs_key: old.fs_key,
+            read_only: old.read_only,
+            propagation,
+            state: MountState::Visible,
+            refs: 0,
+            generation: old.generation,
+            origin: Some(old.id),
+        };
+        state.mounts.insert(id, new_mount.clone());
+        crate::propagation::index_mount(state, &new_mount);
     }
     let new_root = mapping[&source_root];
     state.namespaces.insert(

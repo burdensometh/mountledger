@@ -53,6 +53,7 @@ pub fn close(state: &mut State, reference: RefId) -> Result<bool, LedgerError> {
     let reclaim = mount.refs == 0 && mount.state == MountState::Detached;
     let mount_id = mount.id;
     if reclaim {
+        propagation::unindex_mount(state, mount_id);
         state.mounts.remove(&mount_id);
     }
     Ok(reclaim)
@@ -82,6 +83,11 @@ pub fn unmount(state: &mut State, namespace: u64, path: &str, propagate: bool) -
         if entry.refs == 0 {
             reclaimed.push(target);
         }
+    }
+    // Detached mounts never become visible again, so every detached target
+    // leaves the propagation and child-name indexes immediately.
+    for target in &detached {
+        propagation::unindex_mount(state, *target);
     }
     for target in reclaimed {
         state.mounts.remove(&target);
