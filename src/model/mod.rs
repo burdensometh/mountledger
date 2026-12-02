@@ -6,6 +6,12 @@ pub type MountId = u64;
 pub type RefId = u64;
 pub type PeerGroupId = u64;
 pub type OperationId = String;
+/// Client-supplied idempotency key for a reference ownership transfer
+/// ("转移号"). Retrying a transfer with the same id replays the original
+/// outcome instead of moving the reference again.
+pub type TransferId = String;
+/// Identifier of a local client that holds a transferred reference.
+pub type ClientId = String;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Propagation {
@@ -99,6 +105,30 @@ pub struct OperationRecord {
     pub mounts: Vec<MountId>,
 }
 
+/// Durable record of one reference handoff from one local client to another.
+///
+/// The transfer atomically replaces [`OpenRef`] `old_ref` with `new_ref`
+/// pointing at the same mount instance and carrying the same mount
+/// `generation`. The record is the idempotency ledger: a retry carrying the
+/// same [`TransferId`] returns the stored `new_ref` without touching reference
+/// counts, and the record survives checkpoint/reopen so that both receipts
+/// already delivered and receipts still pending (lost in transit) converge on
+/// the same ownership result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferRecord {
+    pub id: TransferId,
+    /// The local client receiving ownership of the reference.
+    pub client: ClientId,
+    /// Reference number that was invalidated by the transfer.
+    pub old_ref: RefId,
+    /// New reference number owned by `client`; readable until closed.
+    pub new_ref: RefId,
+    /// The mount instance the handed-over reference still addresses.
+    pub mount: MountId,
+    /// Original mount generation preserved across the handoff.
+    pub generation: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
     pub next_namespace: NamespaceId,
@@ -109,6 +139,8 @@ pub struct State {
     pub mounts: BTreeMap<MountId, Mount>,
     pub refs: BTreeMap<RefId, OpenRef>,
     pub operations: BTreeMap<OperationId, OperationRecord>,
+    /// Idempotency ledger for reference transfers, keyed by transfer number.
+    pub transfers: BTreeMap<TransferId, TransferRecord>,
     pub failpoints: BTreeSet<String>,
 }
 
@@ -123,6 +155,7 @@ impl Default for State {
             mounts: BTreeMap::new(),
             refs: BTreeMap::new(),
             operations: BTreeMap::new(),
+            transfers: BTreeMap::new(),
             failpoints: BTreeSet::new(),
         }
     }
@@ -137,6 +170,7 @@ pub enum LedgerError {
     PathNotFound { namespace: NamespaceId, path: String },
     PathExists { namespace: NamespaceId, path: String },
     RefNotFound(RefId),
+    TransferConflict(String),
     InvalidPath(String),
     InvalidPropagation(String),
     InvalidState(String),
@@ -164,6 +198,7 @@ impl fmt::Display for LedgerError {
                 write!(f, "path {path} already exists in namespace {namespace}")
             }
             Self::RefNotFound(id) => write!(f, "reference {id} not found"),
+            Self::TransferConflict(message) => write!(f, "transfer conflict: {message}"),
             Self::InvalidPath(path) => write!(f, "invalid path {path}"),
             Self::InvalidPropagation(value) => write!(f, "invalid propagation {value}"),
             Self::InvalidState(value) => write!(f, "invalid state {value}"),

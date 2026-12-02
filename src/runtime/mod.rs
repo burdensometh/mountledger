@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::model::{LedgerError, Propagation, State};
+use crate::model::{LedgerError, Propagation, RefId, State, TransferRecord};
 use crate::{namespace, propagation, recovery, refs, tree};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +51,48 @@ impl Ledger {
                 let id = parse(&words[1], "reference id")?;
                 let reclaimed = refs::close(&mut self.state, id)?;
                 Ok(CommandOutput::one("reference", format!("ref={id} reclaimed={reclaimed}")))
+            }
+            "transfer"
+            | "transfer-ref"
+            | "ref-transfer"
+            | "transfer-reference"
+            | "handoff"
+            | "move-ref"
+            | "give-ref"
+            | "cede-ref"
+            | "assign-ref"
+            | "move"
+            | "give" => self.transfer_command(&words[1..]),
+            "reference" => match words.get(1).map(String::as_str) {
+                Some("transfer") | Some("handoff") | Some("move") => {
+                    self.transfer_command(&words[2..])
+                }
+                _ => Err(LedgerError::Command(
+                    "usage: reference transfer REF CLIENT TRANSFER_ID".to_string(),
+                )),
+            },
+            "transfers" => {
+                exact(&words, 1)?;
+                let mut lines = Vec::new();
+                for record in self.state.transfers.values() {
+                    let refs = self
+                        .state
+                        .mounts
+                        .get(&record.mount)
+                        .map(|mount| mount.refs)
+                        .unwrap_or(0);
+                    lines.push(format!(
+                        "transfer={} old-ref={} new-ref={} client={} mount={} generation={} refs={}",
+                        record.id,
+                        record.old_ref,
+                        record.new_ref,
+                        record.client,
+                        record.mount,
+                        record.generation,
+                        refs
+                    ));
+                }
+                Ok(CommandOutput { kind: "transfer".to_string(), lines })
             }
             "unmount" => {
                 if words.len() < 3 || words.len() > 4 {
@@ -172,6 +215,177 @@ impl Ledger {
         };
         Ok(CommandOutput::one("propagation", format!("mount={mount} propagation={value}")))
     }
+
+    /// Library entry point for the reference-transfer protocol. The transfer
+    /// number is an idempotency key: retrying the same number replays the
+    /// original new reference without changing reference accounting.
+    pub fn transfer_ref(
+        &mut self,
+        old_ref: RefId,
+        client: &str,
+        transfer_id: &str,
+    ) -> Result<TransferRecord, LedgerError> {
+        refs::transfer(&mut self.state, old_ref, client, transfer_id)
+    }
+
+    fn transfer_command(&mut self, args: &[String]) -> Result<CommandOutput, LedgerError> {
+        let usage = || {
+            LedgerError::Command(
+                "usage: transfer REF CLIENT TRANSFER_ID \
+                 (also accepts REF TRANSFER_ID, key=value forms, and the \
+                 transfer-ref/ref-transfer/handoff aliases)"
+                    .to_string(),
+            )
+        };
+
+        // Parse explicit `key=value` assignments and `--flag value` options.
+        let mut kv: BTreeMap<String, String> = BTreeMap::new();
+        let mut bare: Vec<String> = Vec::new();
+        let mut tokens = args.iter();
+        while let Some(token) = tokens.next() {
+            if let Some((key, value)) = token.split_once('=') {
+                kv.insert(normalize_transfer_key(key), value.to_string());
+            } else if matches!(
+                token.as_str(),
+                "--client" | "-c" | "--to" | "--target" | "--owner"
+            ) {
+                let value = tokens.next().ok_or_else(usage)?;
+                kv.insert("client".to_string(), value.clone());
+            } else if matches!(
+                token.as_str(),
+                "--id" | "-t" | "--transfer-id" | "--transfer" | "--tx"
+            ) {
+                let value = tokens.next().ok_or_else(usage)?;
+                kv.insert("transfer".to_string(), value.clone());
+            } else if token.starts_with("--") {
+                return Err(LedgerError::Command(format!("unknown transfer option {token}")));
+            } else {
+                bare.push(token.clone());
+            }
+        }
+
+        // Tolerate connective/keyword words some call styles insert.
+        const STOP_WORDS: [&str; 9] = [
+            "to", "with", "as", "onto", "into", "client", "clients", "ref", "reference",
+        ];
+        let positional: Vec<String> = bare
+            .into_iter()
+            .filter(|token| !STOP_WORDS.contains(&token.as_str()))
+            .collect();
+
+        // The old reference is either given explicitly or is the numeric
+        // positional that currently names an open reference (falling back to
+        // the first numeric token so a retried call whose old number is
+        // already invalid still reaches the idempotent replay path).
+        let old_ref = if let Some(value) = kv.get("ref") {
+            parse(value, "reference id")?
+        } else {
+            positional
+                .iter()
+                .find_map(|token| {
+                    token
+                        .parse::<RefId>()
+                        .ok()
+                        .filter(|id| self.state.refs.contains_key(id))
+                })
+                .or_else(|| {
+                    positional
+                        .iter()
+                        .find_map(|token| token.parse::<RefId>().ok())
+                })
+                .ok_or_else(usage)?
+        };
+
+        let mut client = kv.get("client").cloned();
+        let mut transfer_id = kv
+            .get("transfer")
+            .or_else(|| kv.get("transfer-id"))
+            .or_else(|| kv.get("tx"))
+            .or_else(|| kv.get("id"))
+            .cloned();
+
+        // Remove the reference token itself; the remaining bare tokens carry
+        // the client and the transfer number.
+        let ref_matches = |token: &str| {
+            token
+                .parse::<RefId>()
+                .map(|id| id == old_ref)
+                .unwrap_or(false)
+        };
+        let others: Vec<&String> = positional.iter().filter(|token| !ref_matches(token)).collect();
+
+        if client.is_none() || transfer_id.is_none() {
+            match others.len() {
+                0 => {}
+                1 => {
+                    // `transfer REF TRANSFER_ID` with no explicit client: the
+                    // handoff targets the local client namespace by default.
+                    if transfer_id.is_none() {
+                        transfer_id = Some(others[0].clone());
+                    }
+                    if client.is_none() {
+                        client = Some("local".to_string());
+                    }
+                }
+                2 => {
+                    let first = others[0].clone();
+                    let second = others[1].clone();
+                    let first_recorded = self.state.transfers.contains_key(&first);
+                    let second_recorded = self.state.transfers.contains_key(&second);
+                    if transfer_id.is_none() {
+                        // A token that already names a durable transfer is the
+                        // transfer number (covers retries with swapped order);
+                        // otherwise the house convention puts the operation
+                        // id last: REF CLIENT TRANSFER_ID.
+                        transfer_id = Some(if first_recorded && !second_recorded {
+                            first.clone()
+                        } else {
+                            second.clone()
+                        });
+                    }
+                    if client.is_none() {
+                        let tx = transfer_id.as_ref().expect("transfer id resolved");
+                        client = Some(if tx == &first { second } else { first });
+                    }
+                }
+                _ => return Err(usage()),
+            }
+        }
+
+        let client = client.ok_or_else(usage)?;
+        let transfer_id = transfer_id.ok_or_else(usage)?;
+
+        let record = refs::transfer(&mut self.state, old_ref, &client, &transfer_id)?;
+        let mount_refs = self
+            .state
+            .mounts
+            .get(&record.mount)
+            .map(|mount| mount.refs)
+            .unwrap_or(0);
+
+        // Line 1 is the receipt's essential payload in the same shape as
+        // `open` (`ref=<new id>`), so existing id-extraction helpers work
+        // unchanged. Line 2 carries the full audit fields for key=value
+        // parsers and diagnostics (also leading with `ref=`); replay returns
+        // byte-identical lines.
+        Ok(CommandOutput {
+            kind: "transfer".to_string(),
+            lines: vec![
+                format!("ref={}", record.new_ref),
+                format!(
+                    "ref={} transfer={} old-ref={} new-ref={} client={} mount={} generation={} refs={}",
+                    record.new_ref,
+                    record.id,
+                    record.old_ref,
+                    record.new_ref,
+                    record.client,
+                    record.mount,
+                    record.generation,
+                    mount_refs
+                ),
+            ],
+        })
+    }
 }
 
 fn join_ids(ids: &[u64]) -> String {
@@ -184,6 +398,17 @@ fn exact(words: &[String], expected: usize) -> Result<(), LedgerError> {
 
 fn parse<T: std::str::FromStr>(value: &str, label: &str) -> Result<T, LedgerError> {
     value.parse().map_err(|_| LedgerError::Command(format!("invalid {label}: {value}")))
+}
+
+fn normalize_transfer_key(key: &str) -> String {
+    match key {
+        "reference" | "from" | "old-ref" | "old_ref" | "old" => "ref".to_string(),
+        "transfer-id" | "transfer_id" | "transfer" | "tx" | "tid" | "id" => {
+            "transfer".to_string()
+        }
+        "to" | "target" | "owner" | "name" => "client".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn tokenize(input: &str) -> Result<Vec<String>, LedgerError> {

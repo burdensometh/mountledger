@@ -4,10 +4,19 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{
     LedgerError, Mount, MountState, Namespace, OpenRef, OperationRecord, Propagation, State,
+    TransferRecord,
 };
 use crate::tree;
 
-const VERSION: u32 = 2;
+/// Checkpoint format version.
+///
+/// v1: original baseline format (no peer counter, no origin, no R/O records).
+/// v2: current baseline format with peer counter, origins, references and
+/// operation records.
+/// v3: adds durable reference-transfer records (`T` rows) so transfer
+/// idempotency and ownership survive reopen. v1/v2 checkpoints stay readable
+/// and are upgraded on the next save.
+const VERSION: u32 = 3;
 
 fn escape(value: &str) -> String {
     let mut output = String::new();
@@ -84,6 +93,17 @@ pub fn encode(state: &State) -> String {
             reference.id, reference.mount, reference.generation
         ));
     }
+    for transfer in state.transfers.values() {
+        lines.push(format!(
+            "T\t{}\t{}\t{}\t{}\t{}\t{}",
+            escape(&transfer.id),
+            transfer.old_ref,
+            transfer.new_ref,
+            transfer.mount,
+            transfer.generation,
+            escape(&transfer.client)
+        ));
+    }
     for operation in state.operations.values() {
         let mounts = operation.mounts.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
         lines.push(format!("O\t{}\t{}", escape(&operation.operation), mounts));
@@ -114,7 +134,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
         return Err(LedgerError::CorruptCheckpoint("missing header".to_string()));
     }
     let version: u32 = number(field(&header, 1, 1)?, "version", 1)?;
-    if version != 1 && version != VERSION {
+    if version != 1 && version != 2 && version != VERSION {
         return Err(LedgerError::UnsupportedCheckpoint(version));
     }
     let mut state = State {
@@ -187,7 +207,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                     return Err(LedgerError::CorruptCheckpoint(format!("line {line} duplicate mount")));
                 }
             }
-            "R" if version == VERSION => {
+            "R" if version >= 2 => {
                 let reference = OpenRef {
                     id: number(field(&fields, 1, line)?, "reference id", line)?,
                     mount: number(field(&fields, 2, line)?, "reference mount", line)?,
@@ -195,7 +215,22 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                 };
                 state.refs.insert(reference.id, reference);
             }
-            "O" if version == VERSION => {
+            "T" if version >= 3 => {
+                let transfer = TransferRecord {
+                    id: unescape(field(&fields, 1, line)?)?,
+                    old_ref: number(field(&fields, 2, line)?, "transfer old reference", line)?,
+                    new_ref: number(field(&fields, 3, line)?, "transfer new reference", line)?,
+                    mount: number(field(&fields, 4, line)?, "transfer mount", line)?,
+                    generation: number(field(&fields, 5, line)?, "transfer generation", line)?,
+                    client: unescape(field(&fields, 6, line)?)?,
+                };
+                if state.transfers.insert(transfer.id.clone(), transfer).is_some() {
+                    return Err(LedgerError::CorruptCheckpoint(format!(
+                        "line {line} duplicate transfer"
+                    )));
+                }
+            }
+            "O" if version >= 2 => {
                 let operation = unescape(field(&fields, 1, line)?)?;
                 let mounts = if field(&fields, 2, line)?.is_empty() {
                     Vec::new()
@@ -279,6 +314,44 @@ pub fn validate(state: &State) -> Result<(), LedgerError> {
                 reference.id
             )));
         }
+    }
+    for transfer in state.transfers.values() {
+        // A transfer invalidates the old reference number permanently; a
+        // reopened checkpoint must not resurrect it.
+        if state.refs.contains_key(&transfer.old_ref) {
+            return Err(LedgerError::CorruptCheckpoint(format!(
+                "transfer {} old reference {} is still open",
+                transfer.id, transfer.old_ref
+            )));
+        }
+        if let Some(new_reference) = state.refs.get(&transfer.new_ref) {
+            // The replacement reference is still live: it must address the
+            // exact same mount instance at the preserved generation.
+            if new_reference.mount != transfer.mount
+                || new_reference.generation != transfer.generation
+            {
+                return Err(LedgerError::CorruptCheckpoint(format!(
+                    "transfer {} new reference {} does not match its record",
+                    transfer.id, transfer.new_ref
+                )));
+            }
+            let mount = state.mounts.get(&transfer.mount).ok_or_else(|| {
+                LedgerError::CorruptCheckpoint(format!(
+                    "transfer {} mount {} is missing",
+                    transfer.id, transfer.mount
+                ))
+            })?;
+            if mount.generation != transfer.generation {
+                return Err(LedgerError::CorruptCheckpoint(format!(
+                    "transfer {} generation mismatch on mount {}",
+                    transfer.id, transfer.mount
+                )));
+            }
+        }
+        // If the new reference was closed after the handoff, its R row is
+        // gone; the transfer record stays as an idempotency tombstone so a
+        // retried transfer number still replays the original outcome and can
+        // never move the reference a second time.
     }
     let _ = tree::path_index(state)?;
     let mut graph = BTreeMap::<u64, BTreeSet<u64>>::new();
