@@ -14,6 +14,7 @@ Run a scenario:
 ```sh
 cargo run -- run examples/shared-clone.ml
 cargo run -- run examples/deferred-reopen.ml
+cargo run -- run examples/recursive-unmount.ml
 ```
 
 The line protocol also accepts commands on standard input. Names and paths may be quoted with double quotes. Every mutating mount request carries an operation ID; retrying the same operation returns the original mount identities instead of applying the event again.
@@ -30,7 +31,7 @@ The line protocol also accepts commands on standard input. Names and paths may b
 - `checkpoint PATH`, `reopen PATH`
 - `failpoint on|off propagation.after_first|checkpoint.after_write`
 
-`view` contains stable namespace paths, mount identities, backing keys, read-only flags, propagation roles, reference counts, and origins. Unmount removes a path from new lookup immediately. A detached mount with open references stays inspectable until the last reference closes. Checkpoints use an atomic temporary-file replacement and validate namespace ownership, tree structure, visible path uniqueness, propagation masters, and reference accounting before a reopened state becomes active.
+`view` contains stable namespace paths, mount identities, backing keys, read-only flags, propagation roles, reference counts, and origins. Unmount removes a path from new lookup immediately. A path with child mounts is unmounted **recursively and lazily**: the whole parent-edge subtree (root plus every descendant) flips to detached in one step, so new path lookups and views cannot see any part of it, while open references keep reading their original mount instances. Reclamation is ordered bottom-up: a detached instance is removed only once its own reference count is zero and no descendant instances remain; closing the last reference of a descendant cascades reclamation up the chain, so a parent outlives all of its descendants and its own references. With `unmount ... propagate`, the recursive boundary is applied to every shared/slave peer counterpart, so each peer detaches the corresponding subtree at the same boundary. A detached mount with open references stays inspectable until the last reference closes. Checkpoints use an atomic temporary-file replacement and validate namespace ownership, tree structure, visible path uniqueness, propagation masters, and reference accounting before a reopened state becomes active.
 
 ## Performance workload
 

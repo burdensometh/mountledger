@@ -117,6 +117,20 @@ pub fn visible_children(state: &State, parent: MountId) -> Vec<MountId> {
     children
 }
 
+/// Direct child mount ids of `parent`, regardless of mount state, sorted by
+/// id. Detached subtrees stay linked through parent edges so recursive
+/// unmount and ordered reclamation can walk the full hierarchy.
+pub fn child_ids(state: &State, parent: MountId) -> Vec<MountId> {
+    let mut children: Vec<MountId> = state
+        .mounts
+        .values()
+        .filter(|mount| mount.parent == Some(parent))
+        .map(|mount| mount.id)
+        .collect();
+    children.sort_unstable();
+    children
+}
+
 pub fn subtree_preorder(state: &State, root: MountId) -> Vec<MountId> {
     fn walk(state: &State, id: MountId, output: &mut Vec<MountId>) {
         output.push(id);
@@ -127,6 +141,34 @@ pub fn subtree_preorder(state: &State, root: MountId) -> Vec<MountId> {
     let mut output = Vec::new();
     walk(state, root, &mut output);
     output
+}
+
+/// Every mount id in the parent-edge subtree rooted at `root` (root first,
+/// descendants afterwards). Unlike [`subtree_preorder`] this follows children
+/// in every state, so an already-detached descendant is part of the same
+/// recursive detachment/reclamation boundary. The traversal is depth-first and
+/// parent-before-child.
+pub fn subtree_ids(state: &State, root: MountId) -> Vec<MountId> {
+    let mut output = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) || !state.mounts.contains_key(&id) {
+            continue;
+        }
+        output.push(id);
+        let children = child_ids(state, id);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    output
+}
+
+/// Reverse of [`subtree_ids`]: every descendant is ordered before its ancestor,
+/// suitable for bottom-up reclamation.
+pub fn subtree_postorder(state: &State, root: MountId) -> Vec<MountId> {
+    subtree_ids(state, root).into_iter().rev().collect()
 }
 
 pub fn namespace_view(state: &State, namespace: NamespaceId) -> Result<Vec<(String, Mount)>, LedgerError> {

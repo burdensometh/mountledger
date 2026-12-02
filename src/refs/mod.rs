@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::model::{LedgerError, MountId, MountState, OpenRef, RefId, State};
 use crate::{propagation, tree};
 
@@ -37,55 +39,121 @@ pub fn inspect(state: &State, reference: RefId) -> Result<String, LedgerError> {
     ))
 }
 
-pub fn close(state: &mut State, reference: RefId) -> Result<bool, LedgerError> {
-    let handle = state.refs.remove(&reference).ok_or(LedgerError::RefNotFound(reference))?;
-    let mount = state
-        .mounts
-        .get_mut(&handle.mount)
-        .ok_or(LedgerError::MountNotFound(handle.mount))?;
-    if mount.refs == 0 {
-        return Err(LedgerError::CorruptCheckpoint(format!(
-            "reference count underflow on mount {}",
-            mount.id
-        )));
-    }
-    mount.refs -= 1;
-    let reclaim = mount.refs == 0 && mount.state == MountState::Detached;
-    let mount_id = mount.id;
-    if reclaim {
-        state.mounts.remove(&mount_id);
-    }
-    Ok(reclaim)
+/// A detached instance may be reclaimed only when it has no open references
+/// and no remaining child instances. The second condition is what keeps a
+/// parent alive until every descendant has been released.
+fn is_reclaimable(state: &State, mount_id: MountId) -> bool {
+    let Some(mount) = state.mounts.get(&mount_id) else {
+        return false;
+    };
+    mount.state == MountState::Detached
+        && mount.refs == 0
+        && !state
+            .mounts
+            .values()
+            .any(|child| child.parent == Some(mount_id))
 }
 
-pub fn unmount(state: &mut State, namespace: u64, path: &str, propagate: bool) -> Result<Vec<MountId>, LedgerError> {
-    let mount = tree::resolve(state, namespace, path)?;
-    if state.mounts[&mount].parent.is_none() {
+/// Reclaim `start` if eligible, then walk up the parent chain reclaiming each
+/// ancestor that became eligible. Returns the reclaimed ids in removal order
+/// (deepest first).
+pub fn reclaim_cascade(state: &mut State, start: MountId) -> Vec<MountId> {
+    let mut reclaimed = Vec::new();
+    let mut current = Some(start);
+    while let Some(mount_id) = current {
+        if !is_reclaimable(state, mount_id) {
+            break;
+        }
+        let parent = state.mounts[&mount_id].parent;
+        state.mounts.remove(&mount_id);
+        reclaimed.push(mount_id);
+        current = parent;
+    }
+    reclaimed
+}
+
+pub fn close(state: &mut State, reference: RefId) -> Result<bool, LedgerError> {
+    let handle = state
+        .refs
+        .remove(&reference)
+        .ok_or(LedgerError::RefNotFound(reference))?;
+    let mount_id = handle.mount;
+    {
+        let mount = state
+            .mounts
+            .get_mut(&mount_id)
+            .ok_or(LedgerError::MountNotFound(mount_id))?;
+        if mount.refs == 0 {
+            return Err(LedgerError::CorruptCheckpoint(format!(
+                "reference count underflow on mount {mount_id}"
+            )));
+        }
+        mount.refs -= 1;
+    }
+    // Closing the last reference of a detached leaf releases it; the cascade
+    // then reclaims ancestors bottom-up once their own references and all
+    // descendants are gone.
+    let reclaimed = reclaim_cascade(state, mount_id);
+    Ok(reclaimed.first() == Some(&mount_id))
+}
+
+/// Recursive lazy unmount.
+///
+/// The resolved path and, for `propagate`, every peer counterpart form the
+/// detachment boundaries. Each boundary is expanded to its full recursive
+/// subtree and the whole set is flipped to [`MountState::Detached`] in one
+/// step, so subsequent path lookups and views cannot see any part of the
+/// subtree while existing [`OpenRef`]s keep reading their original instances.
+///
+/// Instances without open references are reclaimed bottom-up immediately;
+/// referenced instances survive and are reclaimed by [`close`] via
+/// [`reclaim_cascade`], which guarantees a parent is never removed before
+/// all of its descendants and its own references are released.
+pub fn unmount(
+    state: &mut State,
+    namespace: u64,
+    path: &str,
+    propagate: bool,
+) -> Result<Vec<MountId>, LedgerError> {
+    let root = tree::resolve(state, namespace, path)?;
+    if state.mounts[&root].parent.is_none() {
         return Err(LedgerError::RootUnmount);
     }
-    let targets = if propagate {
-        propagation::corresponding_mounts(state, mount)?
+    let boundaries = if propagate {
+        propagation::corresponding_mounts(state, root)?
     } else {
-        vec![mount]
+        vec![root]
     };
-    for target in &targets {
-        if !tree::visible_children(state, *target).is_empty() {
-            return Err(LedgerError::HasChildren(*target));
+
+    // Expand every boundary to the closure of its parent edges. Every peer
+    // therefore detaches the subtree at the same relative boundary (the
+    // counterpart of the requested path plus all descendants beneath it).
+    let mut targets = BTreeSet::new();
+    for boundary in &boundaries {
+        for mount_id in tree::subtree_ids(state, *boundary) {
+            targets.insert(mount_id);
         }
     }
-    let mut detached = Vec::new();
-    let mut reclaimed = Vec::new();
-    for target in targets {
-        let entry = state.mounts.get_mut(&target).ok_or(LedgerError::MountNotFound(target))?;
-        entry.state = MountState::Detached;
-        detached.push(target);
-        if entry.refs == 0 {
-            reclaimed.push(target);
+
+    // Atomic separation: no lookup can observe a partially detached subtree.
+    let mut detached = Vec::with_capacity(targets.len());
+    for mount_id in &targets {
+        let mount = state
+            .mounts
+            .get_mut(mount_id)
+            .ok_or(LedgerError::MountNotFound(*mount_id))?;
+        mount.state = MountState::Detached;
+        detached.push(*mount_id);
+    }
+
+    // Bottom-up reclamation of unreferenced instances. Processing post-order
+    // ensures descendants are gone (or kept alive by references) before a
+    // parent is considered; reclaim_cascade repeats the ordering up the chain.
+    for boundary in &boundaries {
+        for mount_id in tree::subtree_postorder(state, *boundary) {
+            reclaim_cascade(state, mount_id);
         }
     }
-    for target in reclaimed {
-        state.mounts.remove(&target);
-    }
+
     Ok(detached)
 }
-
