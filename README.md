@@ -16,12 +16,13 @@ cargo run -- run examples/shared-clone.ml
 cargo run -- run examples/deferred-reopen.ml
 ```
 
-The line protocol also accepts commands on standard input. Names and paths may be quoted with double quotes. Every mutating mount request carries an operation ID; retrying the same operation returns the original mount identities instead of applying the event again.
+The line protocol also accepts commands on standard input. Names and paths may be quoted with double quotes. Every mutating mount request carries an operation ID. Operation IDs are scoped to the target namespace: two namespace clients may number their requests independently and reuse the same operation string without one request being mistaken for the other's retry. Retrying an operation inside its own namespace returns the original mount identities and propagation result instead of applying the event again. Reusing a committed operation ID with different content (path, filesystem key, read-only flag, or propagation role) is rejected.
 
 ## Protocol summary
 
 - `namespace create NAME`
 - `namespace clone SOURCE NAME shared|private`
+- `namespace delete NAME`
 - `propagation NS PATH private|shared|slave [MASTER_GROUP]`
 - `mount NS PATH FS_KEY OPERATION [ro] [private|shared:N|slave:N]`
 - `unmount NS PATH [local|propagate]`
@@ -29,6 +30,8 @@ The line protocol also accepts commands on standard input. Names and paths may b
 - `view NS`, `validate`
 - `checkpoint PATH`, `reopen PATH`
 - `failpoint on|off propagation.after_first|checkpoint.after_write`
+
+`namespace delete` removes the namespace and its mounts, but refuses while any open reference points at them. The namespace's committed operation records are retained and stay bound to its internal namespace id. Recreating a namespace with the same name allocates a fresh id, so requests from the deleted incarnation can never be replayed against the new one; old records simply do not match it. Checkpoints persist this scoping (format version 3), and checkpoints written by older versions are still readable.
 
 `view` contains stable namespace paths, mount identities, backing keys, read-only flags, propagation roles, reference counts, and origins. Unmount removes a path from new lookup immediately. A detached mount with open references stays inspectable until the last reference closes. Checkpoints use an atomic temporary-file replacement and validate namespace ownership, tree structure, visible path uniqueness, propagation masters, and reference accounting before a reopened state becomes active.
 

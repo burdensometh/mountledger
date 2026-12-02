@@ -122,3 +122,21 @@ pub fn clone_namespace(
     Ok(new_namespace)
 }
 
+/// Removes a namespace and every mount owned by it. Refuses while open
+/// references still point at its mounts. Committed operation records are kept
+/// and stay bound to this namespace id, so a later same-name recreation (which
+/// gets a fresh id) can never inherit or replay them.
+pub fn delete(state: &mut State, name: &str) -> Result<NamespaceId, LedgerError> {
+    let namespace_id = namespace_by_name(state, name)?;
+    let busy = state
+        .refs
+        .values()
+        .any(|reference| state.mounts.get(&reference.mount).is_some_and(|mount| mount.namespace == namespace_id));
+    if busy {
+        return Err(LedgerError::NamespaceBusy(namespace_id));
+    }
+    state.mounts.retain(|_, mount| mount.namespace != namespace_id);
+    state.namespaces.remove(&namespace_id);
+    Ok(namespace_id)
+}
+

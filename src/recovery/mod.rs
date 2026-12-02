@@ -3,11 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::model::{
-    LedgerError, Mount, MountState, Namespace, OpenRef, OperationRecord, Propagation, State,
+    LedgerError, Mount, MountState, Namespace, OpenRef, OperationKey, OperationRecord, Propagation,
+    State,
 };
 use crate::tree;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 fn escape(value: &str) -> String {
     let mut output = String::new();
@@ -86,7 +87,16 @@ pub fn encode(state: &State) -> String {
     }
     for operation in state.operations.values() {
         let mounts = operation.mounts.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-        lines.push(format!("O\t{}\t{}", escape(&operation.operation), mounts));
+        lines.push(format!(
+            "O\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            operation.namespace,
+            escape(&operation.operation),
+            mounts,
+            escape(&operation.path),
+            escape(&operation.fs_key),
+            u8::from(operation.read_only),
+            operation.propagation.encode()
+        ));
     }
     lines.push(String::new());
     lines.join("\n")
@@ -114,7 +124,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
         return Err(LedgerError::CorruptCheckpoint("missing header".to_string()));
     }
     let version: u32 = number(field(&header, 1, 1)?, "version", 1)?;
-    if version != 1 && version != VERSION {
+    if version != 1 && version != 2 && version != VERSION {
         return Err(LedgerError::UnsupportedCheckpoint(version));
     }
     let mut state = State {
@@ -187,7 +197,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                     return Err(LedgerError::CorruptCheckpoint(format!("line {line} duplicate mount")));
                 }
             }
-            "R" if version == VERSION => {
+            "R" if version >= 2 => {
                 let reference = OpenRef {
                     id: number(field(&fields, 1, line)?, "reference id", line)?,
                     mount: number(field(&fields, 2, line)?, "reference mount", line)?,
@@ -195,17 +205,76 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                 };
                 state.refs.insert(reference.id, reference);
             }
-            "O" if version == VERSION => {
-                let operation = unescape(field(&fields, 1, line)?)?;
-                let mounts = if field(&fields, 2, line)?.is_empty() {
-                    Vec::new()
+            "O" if version >= 2 => {
+                let operation = if version == 2 {
+                    // v2 keyed operations only by the client id. Rebind the
+                    // record to the namespace that owns its first produced
+                    // mount; the stored request content is reconstructed from
+                    // that mount for retry/conflict checking. Records whose
+                    // mounts were all reclaimed cannot be replayed and are
+                    // dropped.
+                    let id = unescape(field(&fields, 1, line)?)?;
+                    let mounts = if field(&fields, 2, line)?.is_empty() {
+                        Vec::new()
+                    } else {
+                        field(&fields, 2, line)?
+                            .split(',')
+                            .map(|value| number(value, "operation mount", line))
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
+                    let first = match mounts.first() {
+                        Some(mount) => *mount,
+                        None => continue,
+                    };
+                    let mount = state
+                        .mounts
+                        .get(&first)
+                        .ok_or_else(|| {
+                            LedgerError::CorruptCheckpoint(format!(
+                                "line {line} operation mount {first} missing"
+                            ))
+                        })?
+                        .clone();
+                    let path = tree::path_of(&state, first)?;
+                    OperationRecord {
+                        namespace: mount.namespace,
+                        operation: id,
+                        mounts,
+                        path,
+                        fs_key: mount.fs_key,
+                        read_only: mount.read_only,
+                        propagation: mount.propagation,
+                    }
                 } else {
-                    field(&fields, 2, line)?
-                        .split(',')
-                        .map(|value| number(value, "operation mount", line))
-                        .collect::<Result<Vec<_>, _>>()?
+                    let namespace = number(field(&fields, 1, line)?, "operation namespace", line)?;
+                    let id = unescape(field(&fields, 2, line)?)?;
+                    let mounts = if field(&fields, 3, line)?.is_empty() {
+                        Vec::new()
+                    } else {
+                        field(&fields, 3, line)?
+                            .split(',')
+                            .map(|value| number(value, "operation mount", line))
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
+                    OperationRecord {
+                        namespace,
+                        operation: id.clone(),
+                        mounts,
+                        path: unescape(field(&fields, 4, line)?)?,
+                        fs_key: unescape(field(&fields, 5, line)?)?,
+                        read_only: field(&fields, 6, line)? == "1",
+                        propagation: Propagation::decode(field(&fields, 7, line)?)?,
+                    }
                 };
-                state.operations.insert(operation.clone(), OperationRecord { operation, mounts });
+                let key = OperationKey {
+                    namespace: operation.namespace,
+                    operation: operation.operation.clone(),
+                };
+                if state.operations.insert(key, operation).is_some() {
+                    return Err(LedgerError::CorruptCheckpoint(format!(
+                        "line {line} duplicate operation"
+                    )));
+                }
             }
             kind => {
                 return Err(LedgerError::CorruptCheckpoint(format!(
@@ -278,6 +347,23 @@ pub fn validate(state: &State) -> Result<(), LedgerError> {
                 "reference {} generation mismatch",
                 reference.id
             )));
+        }
+    }
+    for operation in state.operations.values() {
+        // The owning namespace may have been deleted: its committed records
+        // stay bound to the dead namespace id so a recreated same-name
+        // namespace cannot replay them. Mounts removed with that namespace are
+        // absent from the table; mounts that do survive must still belong to
+        // the record's owning namespace.
+        for mount_id in &operation.mounts {
+            if let Some(mount) = state.mounts.get(mount_id) {
+                if mount.namespace != operation.namespace {
+                    return Err(LedgerError::CorruptCheckpoint(format!(
+                        "operation {} mount {mount_id} crosses namespace boundary",
+                        operation.operation
+                    )));
+                }
+            }
         }
     }
     let _ = tree::path_index(state)?;

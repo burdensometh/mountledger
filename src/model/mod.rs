@@ -95,8 +95,26 @@ pub struct OpenRef {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationRecord {
+    pub namespace: NamespaceId,
     pub operation: OperationId,
     pub mounts: Vec<MountId>,
+    /// Snapshot of the original request content. A retry that reuses the
+    /// operation id but changes any of these fields is rejected instead of
+    /// silently returning the previous result.
+    pub path: String,
+    pub fs_key: String,
+    pub read_only: bool,
+    pub propagation: Propagation,
+}
+
+/// Operation IDs are issued independently by each namespace client, so the
+/// dedup scope is (owning namespace id, client operation id). The namespace id
+/// is used rather than the name so that a recreated same-name namespace cannot
+/// replay a previous incarnation's operations.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OperationKey {
+    pub namespace: NamespaceId,
+    pub operation: OperationId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +126,7 @@ pub struct State {
     pub namespaces: BTreeMap<NamespaceId, Namespace>,
     pub mounts: BTreeMap<MountId, Mount>,
     pub refs: BTreeMap<RefId, OpenRef>,
-    pub operations: BTreeMap<OperationId, OperationRecord>,
+    pub operations: BTreeMap<OperationKey, OperationRecord>,
     pub failpoints: BTreeSet<String>,
 }
 
@@ -143,6 +161,8 @@ pub enum LedgerError {
     ReadOnlyParent(MountId),
     RootUnmount,
     HasChildren(MountId),
+    NamespaceBusy(NamespaceId),
+    OperationConflict { namespace: NamespaceId, operation: OperationId },
     CorruptCheckpoint(String),
     UnsupportedCheckpoint(u32),
     Failed(String),
@@ -170,6 +190,10 @@ impl fmt::Display for LedgerError {
             Self::ReadOnlyParent(id) => write!(f, "mount {id} is read-only"),
             Self::RootUnmount => write!(f, "namespace root cannot be unmounted"),
             Self::HasChildren(id) => write!(f, "mount {id} has visible children"),
+            Self::NamespaceBusy(id) => write!(f, "namespace {id} has open references"),
+            Self::OperationConflict { namespace, operation } => {
+                write!(f, "operation {operation} in namespace {namespace} was already committed with different content")
+            }
             Self::CorruptCheckpoint(message) => write!(f, "corrupt checkpoint: {message}"),
             Self::UnsupportedCheckpoint(version) => {
                 write!(f, "unsupported checkpoint version {version}")

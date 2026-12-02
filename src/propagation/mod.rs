@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::model::{
-    LedgerError, Mount, MountId, MountState, OperationId, OperationRecord, PeerGroupId, Propagation,
-    State,
+    LedgerError, Mount, MountId, MountState, OperationId, OperationKey, OperationRecord,
+    PeerGroupId, Propagation, State,
 };
 use crate::tree;
 
@@ -117,19 +117,33 @@ pub fn mount(
     propagation: Propagation,
     operation: &str,
 ) -> Result<Vec<MountId>, LedgerError> {
-    if let Some(record) = state.operations.get(operation) {
+    let key = OperationKey { namespace, operation: operation.to_string() };
+    if let Some(record) = state.operations.get(&key) {
+        // A retry must be byte-for-byte the same request. Reusing an operation
+        // number for different content is rejected rather than returning the
+        // previous mounts. The scope is per namespace: another namespace's
+        // same-numbered operation never reaches this lookup.
+        let same_path = tree::normalize(path).map(|value| value == record.path).unwrap_or(false);
+        let same_content = same_path
+            && record.fs_key == fs_key
+            && record.read_only == read_only
+            && record.propagation == propagation;
+        if !same_content {
+            return Err(LedgerError::OperationConflict {
+                namespace,
+                operation: operation.to_string(),
+            });
+        }
         return Ok(record.mounts.clone());
     }
-    let (parent_path, name) = tree::split_parent(path)?;
+    let normalized = tree::normalize(path)?;
+    let (parent_path, name) = tree::split_parent(&normalized)?;
     let source_parent = tree::resolve(state, namespace, &parent_path)?;
     if state.mounts[&source_parent].read_only {
         return Err(LedgerError::ReadOnlyParent(source_parent));
     }
-    if tree::resolve(state, namespace, path).is_ok() {
-        return Err(LedgerError::PathExists {
-            namespace,
-            path: tree::normalize(path)?,
-        });
+    if tree::resolve(state, namespace, &normalized).is_ok() {
+        return Err(LedgerError::PathExists { namespace, path: normalized.clone() });
     }
     let event = MountEvent {
         operation: operation.to_string(),
@@ -181,10 +195,15 @@ pub fn mount(
         created.push(id);
     }
     state.operations.insert(
-        operation.to_string(),
+        key.clone(),
         OperationRecord {
-            operation: operation.to_string(),
+            namespace,
+            operation: key.operation,
             mounts: created.clone(),
+            path: normalized,
+            fs_key: fs_key.to_string(),
+            read_only,
+            propagation,
         },
     );
     Ok(created)

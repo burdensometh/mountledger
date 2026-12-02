@@ -119,8 +119,12 @@ impl Ledger {
                 let id = namespace::clone_namespace(&mut self.state, source, &args[2], mode)?;
                 Ok(CommandOutput::one("namespace", format!("namespace={id} name={}", args[2])))
             }
+            Some("delete") if args.len() == 2 => {
+                let id = namespace::delete(&mut self.state, &args[1])?;
+                Ok(CommandOutput::one("namespace", format!("namespace={id} deleted name={}", args[1])))
+            }
             _ => Err(LedgerError::Command(
-                "usage: namespace create NAME | namespace clone SOURCE NAME shared|private".to_string(),
+                "usage: namespace create NAME | namespace clone SOURCE NAME shared|private | namespace delete NAME".to_string(),
             )),
         }
     }
