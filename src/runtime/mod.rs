@@ -165,8 +165,8 @@ impl Ledger {
             "shared" => format!("shared:{}", propagation::make_shared(&mut self.state, mount)?),
             "slave" => {
                 let master = parse(args.get(3).ok_or_else(|| LedgerError::Command("slave requires master group".to_string()))?, "master group")?;
-                propagation::make_slave(&mut self.state, mount, master)?;
-                format!("slave:{master}")
+                let group = propagation::make_slave(&mut self.state, mount, master)?;
+                format!("slave:{master}:{group}")
             }
             value => return Err(LedgerError::Command(format!("unknown propagation {value}"))),
         };

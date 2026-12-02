@@ -40,20 +40,73 @@ pub fn make_shared(state: &mut State, mount_id: MountId) -> Result<PeerGroupId, 
     Ok(group)
 }
 
-pub fn make_slave(state: &mut State, mount_id: MountId, master: PeerGroupId) -> Result<(), LedgerError> {
-    if !state
+fn group_exists(state: &State, group: PeerGroupId) -> bool {
+    state
         .mounts
         .values()
-        .any(|mount| mount.propagation == Propagation::Shared(master))
-    {
-        return Err(LedgerError::Command(format!("master peer group {master} not found")));
+        .any(|mount| mount.propagation.group() == Some(group))
+}
+
+/// Slave edges run from the slave's own group toward its master group.
+/// Returns true when `master` already reaches `group` (including equality):
+/// adding an edge `group -> master` would then close a cycle.
+fn reaches_group(state: &State, start: PeerGroupId, target: PeerGroupId) -> bool {
+    let mut queue = VecDeque::from([start]);
+    let mut seen = BTreeSet::from([start]);
+    while let Some(current) = queue.pop_front() {
+        if current == target {
+            return true;
+        }
+        for mount in state.mounts.values() {
+            if let Propagation::Slave {
+                group: slave_group,
+                master: slave_master,
+            } = mount.propagation
+            {
+                if slave_group == current && seen.insert(slave_master) {
+                    queue.push_back(slave_master);
+                }
+            }
+        }
     }
+    false
+}
+
+pub fn make_slave(
+    state: &mut State,
+    mount_id: MountId,
+    master: PeerGroupId,
+) -> Result<PeerGroupId, LedgerError> {
+    if !group_exists(state, master) {
+        return Err(LedgerError::Command(format!(
+            "master peer group {master} not found"
+        )));
+    }
+    let current = state
+        .mounts
+        .get(&mount_id)
+        .ok_or(LedgerError::MountNotFound(mount_id))?
+        .propagation;
+    // A private mount would receive a freshly allocated group; compute its
+    // prospective id without mutating state so validation stays side-effect
+    // free and a rejected relation leaves the graph and counters untouched.
+    let prospective_group = current.group().unwrap_or(state.next_peer);
+    if reaches_group(state, master, prospective_group) {
+        return Err(LedgerError::PropagationCycle {
+            master,
+            group: prospective_group,
+        });
+    }
+    let group = match current {
+        Propagation::Shared(group) | Propagation::Slave { group, .. } => group,
+        Propagation::Private => allocate_peer(state),
+    };
     state
         .mounts
         .get_mut(&mount_id)
-        .ok_or(LedgerError::MountNotFound(mount_id))?
-        .propagation = Propagation::Slave { master };
-    Ok(())
+        .expect("mount checked")
+        .propagation = Propagation::Slave { group, master };
+    Ok(group)
 }
 
 pub fn make_private(state: &mut State, mount_id: MountId) -> Result<(), LedgerError> {
@@ -65,47 +118,47 @@ pub fn make_private(state: &mut State, mount_id: MountId) -> Result<(), LedgerEr
     Ok(())
 }
 
-fn downstream_groups(state: &State, root: PeerGroupId) -> Vec<PeerGroupId> {
-    let mut result = Vec::new();
-    let mut queue = VecDeque::from([root]);
-    let mut seen = BTreeSet::new();
-    while let Some(group) = queue.pop_front() {
-        if !seen.insert(group) {
-            continue;
-        }
-        result.push(group);
-        for mount in state.mounts.values() {
-            if mount.propagation == (Propagation::Slave { master: group }) {
-                if let Propagation::Shared(child_group) = mount.propagation {
-                    queue.push_back(child_group);
-                }
-            }
-        }
-    }
-    result
-}
-
-fn receivers(state: &State, source_parent: MountId) -> Result<Vec<MountId>, LedgerError> {
+/// All mounts that must receive an event originating at `source_parent`.
+///
+/// The walk starts at the source mount's own peer group (if any) and then
+/// crosses slave edges group by group, in the master -> slave direction. A
+/// group-level `visited` set guarantees that:
+/// - every level of a multi-level slave chain is reached exactly once;
+/// - a group reached through several converging paths (diamond) is expanded
+///   only once, so each receiving mount instance is created once;
+/// - a cyclic graph, if one ever slipped past `make_slave`, could not loop.
+fn receivers(state: &State, source_parent: MountId) -> Result<BTreeSet<MountId>, LedgerError> {
     let source = state
         .mounts
         .get(&source_parent)
         .ok_or(LedgerError::MountNotFound(source_parent))?;
     let mut targets = BTreeSet::from([source_parent]);
-    if let Propagation::Shared(group) = source.propagation {
+    let root_group = match source.propagation {
+        Propagation::Private => return Ok(targets),
+        Propagation::Shared(group) | Propagation::Slave { group, .. } => group,
+    };
+    let mut queue = VecDeque::from([root_group]);
+    let mut visited = BTreeSet::from([root_group]);
+    while let Some(group) = queue.pop_front() {
         for mount in state.mounts.values() {
             match mount.propagation {
                 Propagation::Shared(peer) if peer == group => {
                     targets.insert(mount.id);
                 }
-                Propagation::Slave { master } if master == group => {
+                Propagation::Slave {
+                    group: slave_group,
+                    master,
+                } if master == group => {
                     targets.insert(mount.id);
+                    if visited.insert(slave_group) {
+                        queue.push_back(slave_group);
+                    }
                 }
                 _ => {}
             }
         }
-        let _ = downstream_groups(state, group);
     }
-    Ok(targets.into_iter().collect())
+    Ok(targets)
 }
 
 pub fn mount(
@@ -162,6 +215,13 @@ pub fn mount(
         let id = state.next_mount;
         state.next_mount += 1;
         let target_read_only = event.read_only || parent_mount.read_only;
+        let mut target_propagation = event.propagation;
+        if let Propagation::Slave { group: 0, master } = target_propagation {
+            target_propagation = Propagation::Slave {
+                group: allocate_peer(state),
+                master,
+            };
+        }
         state.mounts.insert(
             id,
             Mount {
@@ -171,7 +231,7 @@ pub fn mount(
                 name: event.name.clone(),
                 fs_key: event.fs_key.clone(),
                 read_only: target_read_only,
-                propagation: event.propagation,
+                propagation: target_propagation,
                 state: MountState::Visible,
                 refs: 0,
                 generation: 1,

@@ -11,7 +11,11 @@ pub type OperationId = String;
 pub enum Propagation {
     Private,
     Shared(PeerGroupId),
-    Slave { master: PeerGroupId },
+    /// A slave mount belongs to its own peer group while receiving events
+    /// from its master group. The group identity lets events continue down a
+    /// multi-level slave chain; `group == 0` is the unallocated sentinel used
+    /// while decoding a mount request before the ledger applies it.
+    Slave { group: PeerGroupId, master: PeerGroupId },
 }
 
 impl Propagation {
@@ -19,7 +23,7 @@ impl Propagation {
         match self {
             Self::Private => "private".to_string(),
             Self::Shared(group) => format!("shared:{group}"),
-            Self::Slave { master } => format!("slave:{master}"),
+            Self::Slave { group, master } => format!("slave:{master}:{group}"),
         }
     }
 
@@ -27,16 +31,49 @@ impl Propagation {
         if value == "private" {
             return Ok(Self::Private);
         }
-        let (kind, raw) = value
-            .split_once(':')
+        let mut parts = value.split(':');
+        let kind = parts
+            .next()
             .ok_or_else(|| LedgerError::InvalidPropagation(value.to_string()))?;
-        let id = raw
+        let first = parts
+            .next()
+            .ok_or_else(|| LedgerError::InvalidPropagation(value.to_string()))?
             .parse::<u64>()
             .map_err(|_| LedgerError::InvalidPropagation(value.to_string()))?;
         match kind {
-            "shared" => Ok(Self::Shared(id)),
-            "slave" => Ok(Self::Slave { master: id }),
+            "shared" => {
+                if parts.next().is_some() {
+                    return Err(LedgerError::InvalidPropagation(value.to_string()));
+                }
+                Ok(Self::Shared(first))
+            }
+            "slave" => {
+                // `slave:MASTER` comes from the line protocol; the owning
+                // group is allocated by the ledger when the event is applied.
+                // `slave:MASTER:GROUP` appears in v3 checkpoints.
+                let group = match parts.next() {
+                    None => 0,
+                    Some(raw) => raw
+                        .parse::<u64>()
+                        .map_err(|_| LedgerError::InvalidPropagation(value.to_string()))?,
+                };
+                if parts.next().is_some() {
+                    return Err(LedgerError::InvalidPropagation(value.to_string()));
+                }
+                Ok(Self::Slave {
+                    group,
+                    master: first,
+                })
+            }
             _ => Err(LedgerError::InvalidPropagation(value.to_string())),
+        }
+    }
+
+    /// Peer group this mount belongs to, if it participates in propagation.
+    pub fn group(self) -> Option<PeerGroupId> {
+        match self {
+            Self::Private => None,
+            Self::Shared(group) | Self::Slave { group, .. } => Some(group),
         }
     }
 }
@@ -141,6 +178,7 @@ pub enum LedgerError {
     InvalidPropagation(String),
     InvalidState(String),
     ReadOnlyParent(MountId),
+    PropagationCycle { master: PeerGroupId, group: PeerGroupId },
     RootUnmount,
     HasChildren(MountId),
     CorruptCheckpoint(String),
@@ -168,6 +206,10 @@ impl fmt::Display for LedgerError {
             Self::InvalidPropagation(value) => write!(f, "invalid propagation {value}"),
             Self::InvalidState(value) => write!(f, "invalid state {value}"),
             Self::ReadOnlyParent(id) => write!(f, "mount {id} is read-only"),
+            Self::PropagationCycle { master, group } => write!(
+                f,
+                "slave relation from group {master} to group {group} would create a propagation cycle"
+            ),
             Self::RootUnmount => write!(f, "namespace root cannot be unmounted"),
             Self::HasChildren(id) => write!(f, "mount {id} has visible children"),
             Self::CorruptCheckpoint(message) => write!(f, "corrupt checkpoint: {message}"),

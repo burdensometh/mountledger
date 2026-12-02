@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,7 +7,7 @@ use crate::model::{
 };
 use crate::tree;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 fn escape(value: &str) -> String {
     let mut output = String::new();
@@ -114,7 +114,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
         return Err(LedgerError::CorruptCheckpoint("missing header".to_string()));
     }
     let version: u32 = number(field(&header, 1, 1)?, "version", 1)?;
-    if version != 1 && version != VERSION {
+    if version != 1 && version != 2 && version != VERSION {
         return Err(LedgerError::UnsupportedCheckpoint(version));
     }
     let mut state = State {
@@ -179,15 +179,25 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                     read_only: field(&fields, 6, line)? == "1",
                     propagation,
                     state: MountState::decode(field(&fields, state_index, line)?)?,
-                    refs: number(field(&fields, refs_index, line)?, "reference count", line)?,
-                    generation: number(field(&fields, generation_index, line)?, "generation", line)?,
+                    // v1 rows end at state; references, generations and
+                    // origins were not recorded by that format.
+                    refs: if version == 1 {
+                        0
+                    } else {
+                        number(field(&fields, refs_index, line)?, "reference count", line)?
+                    },
+                    generation: if version == 1 {
+                        1
+                    } else {
+                        number(field(&fields, generation_index, line)?, "generation", line)?
+                    },
                     origin,
                 };
                 if state.mounts.insert(id, mount).is_some() {
                     return Err(LedgerError::CorruptCheckpoint(format!("line {line} duplicate mount")));
                 }
             }
-            "R" if version == VERSION => {
+            "R" if version >= 2 => {
                 let reference = OpenRef {
                     id: number(field(&fields, 1, line)?, "reference id", line)?,
                     mount: number(field(&fields, 2, line)?, "reference mount", line)?,
@@ -195,7 +205,7 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
                 };
                 state.refs.insert(reference.id, reference);
             }
-            "O" if version == VERSION => {
+            "O" if version >= 2 => {
                 let operation = unescape(field(&fields, 1, line)?)?;
                 let mounts = if field(&fields, 2, line)?.is_empty() {
                     Vec::new()
@@ -224,6 +234,29 @@ pub fn decode(input: &str) -> Result<State, LedgerError> {
             })
             .max()
             .unwrap_or(1);
+    }
+    // v1 and v2 checkpoints store slave roles without their owning peer
+    // group; v3 records it explicitly. Allocate groups for legacy slaves so
+    // the in-memory graph can propagate along multi-level slave chains. Skip
+    // any group id already referenced in the checkpoint: next_peer is only a
+    // lower bound, so collision must be checked explicitly.
+    if version < VERSION {
+        let mut used: BTreeSet<u64> = state
+            .mounts
+            .values()
+            .filter_map(|mount| mount.propagation.group())
+            .collect();
+        for mount in state.mounts.values_mut() {
+            if let Propagation::Slave { group: 0, master } = mount.propagation {
+                while used.contains(&state.next_peer) {
+                    state.next_peer += 1;
+                }
+                let group = state.next_peer;
+                state.next_peer += 1;
+                used.insert(group);
+                mount.propagation = Propagation::Slave { group, master };
+            }
+        }
     }
     validate(&state)?;
     Ok(state)
@@ -281,25 +314,61 @@ pub fn validate(state: &State) -> Result<(), LedgerError> {
         }
     }
     let _ = tree::path_index(state)?;
-    let mut graph = BTreeMap::<u64, BTreeSet<u64>>::new();
-    let shared: BTreeSet<_> = state
-        .mounts
-        .values()
-        .filter_map(|mount| match mount.propagation {
-            Propagation::Shared(group) => Some(group),
-            _ => None,
-        })
-        .collect();
+    let mut groups: BTreeSet<u64> = BTreeSet::new();
     for mount in state.mounts.values() {
-        if let Propagation::Slave { master } = mount.propagation {
-            if !shared.contains(&master) {
+        if let Some(group) = mount.propagation.group() {
+            groups.insert(group);
+        }
+    }
+    // Slave edges run group -> master. Reject dangling masters, unallocated
+    // slave groups, and any cycle: a reopened ledger must never hold a graph
+    // that live commands are forbidden from creating.
+    let mut edges: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for mount in state.mounts.values() {
+        if let Propagation::Slave { group, master } = mount.propagation {
+            if group == 0 {
+                return Err(LedgerError::CorruptCheckpoint(format!(
+                    "mount {} has an unallocated slave group",
+                    mount.id
+                )));
+            }
+            if !groups.contains(&master) {
                 return Err(LedgerError::CorruptCheckpoint(format!(
                     "mount {} references unknown master group {}",
                     mount.id, master
                 )));
             }
-            graph.entry(master).or_default();
+            edges.entry(group).or_default().insert(master);
+            edges.entry(master).or_default();
         }
+    }
+    let mut indegree: BTreeMap<u64, usize> = groups.iter().map(|group| (*group, 0)).collect();
+    for targets in edges.values() {
+        for target in targets {
+            *indegree.entry(*target).or_default() += 1;
+        }
+    }
+    let mut queue: VecDeque<u64> = indegree
+        .iter()
+        .filter_map(|(group, degree)| (*degree == 0).then_some(*group))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(group) = queue.pop_front() {
+        visited += 1;
+        if let Some(targets) = edges.get(&group) {
+            for target in targets {
+                let degree = indegree.get_mut(target).expect("indegree tracked");
+                *degree -= 1;
+                if *degree == 0 {
+                    queue.push_back(*target);
+                }
+            }
+        }
+    }
+    if visited != groups.len() {
+        return Err(LedgerError::CorruptCheckpoint(
+            "propagation graph contains a cycle".to_string(),
+        ));
     }
     Ok(())
 }

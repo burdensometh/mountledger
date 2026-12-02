@@ -8,4 +8,3 @@ pub mod tree;
 
 pub use model::{LedgerError, MountId, NamespaceId, Propagation, RefId};
 pub use runtime::{CommandOutput, Ledger};
-
